@@ -26,7 +26,7 @@ CREATE TABLE IF NOT EXISTS ship(name TEXT PRIMARY KEY, mmsi INTEGER, imo INTEGER
   next_check TEXT);
 CREATE TABLE IF NOT EXISTS sighting(mmsi INTEGER, seen_at TEXT, lat REAL, lon REAL, sog REAL, cog REAL,
   nav_status INTEGER, destination TEXT, dest_code TEXT, eta TEXT, PRIMARY KEY(mmsi, seen_at));
-CREATE TABLE IF NOT EXISTS usage(month TEXT PRIMARY KEY, calls INTEGER);
+CREATE TABLE IF NOT EXISTS usage_day(day TEXT PRIMARY KEY, calls INTEGER);
 CREATE TABLE IF NOT EXISTS accuracy(mmsi INTEGER, seen_at TEXT, gap_h REAL, error_nm REAL,
   PRIMARY KEY(mmsi, seen_at));
 """
@@ -41,6 +41,11 @@ def connect(path=None):
     db = sqlite3.connect(path or config.DB, timeout=15)
     db.row_factory = sqlite3.Row
     db.executescript(SCHEMA)
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='usage'").fetchone():
+        # Older versions counted per calendar month. Carry the count over once.
+        db.execute("INSERT OR IGNORE INTO usage_day SELECT date('now'), calls FROM usage ORDER BY month DESC LIMIT 1")
+        db.execute("DROP TABLE usage")
+        db.commit()
     return db
 
 
@@ -55,6 +60,30 @@ def parse_time(value) -> datetime | None:
     return when if when.tzinfo else when.replace(tzinfo=UTC)
 
 
+def lookups_used(db, now: datetime) -> tuple[int, int]:
+    """(lookups in the last 31 days, days until the first of them drops out).
+
+    The provider does not say whether the free plan resets with the calendar
+    month or on the sign-up date. A rolling window is safe either way.
+    """
+    row = db.execute("SELECT SUM(calls) AS n, MIN(day) AS first FROM usage_day WHERE day > ? AND calls > 0",
+                     ((now - timedelta(days=31)).date().isoformat(),)).fetchone()
+    if not row["n"]:
+        return 0, 31
+    first = datetime.fromisoformat(row["first"]).date()
+    return row["n"], max(31 - (now.date() - first).days, 1)
+
+
+def next_look(seen: dict | None, now: datetime) -> datetime:
+    """When another lookup is worth paying for."""
+    if seen is None:
+        return now + timedelta(hours=11)             # out of range: asking is free
+    eta = seen.get("eta")
+    if eta and eta > now:                            # sailing, with a known plan
+        return min(now + timedelta(hours=94), max(eta + timedelta(hours=12), now + timedelta(hours=22)))
+    return now + timedelta(hours=70)
+
+
 def same_name(a, b) -> bool:
     a, b = (re.sub(r"[^A-Z0-9]", "", str(x or "").upper()) for x in (a, b))
     return bool(a) and a == b
@@ -63,16 +92,15 @@ def same_name(a, b) -> bool:
 class VesselApi:
     def __init__(self, key: str, db, limit: int, now=None):
         self.key, self.db, self.limit = key, db, limit
-        self.month = (now or datetime.now(UTC)).strftime("%Y-%m")
+        self.now = now
 
     def used(self) -> int:
-        row = self.db.execute("SELECT calls FROM usage WHERE month=?", (self.month,)).fetchone()
-        return row["calls"] if row else 0
+        return lookups_used(self.db, self.now or datetime.now(UTC))[0]
 
     def get(self, path: str, params: dict):
         """Parsed JSON, or None for 'not found'."""
         if self.used() >= self.limit:
-            raise ApiProblem(f"monthly limit of {self.limit} lookups reached")
+            raise ApiProblem(f"limit of {self.limit} lookups in 31 days reached")
         request = urllib.request.Request(
             f"{BASE}{path}?{urllib.parse.urlencode(params)}",
             headers={"Authorization": f"Bearer {self.key}", "Accept": "application/json",
@@ -90,8 +118,8 @@ class VesselApi:
             raise ApiProblem(f"could not reach the service ({err})") from None
         except ValueError:
             raise ApiProblem("the service sent a reply that is not JSON") from None
-        self.db.execute("INSERT INTO usage VALUES(?,1) ON CONFLICT(month) DO UPDATE SET calls=calls+1",
-                        (self.month,))
+        self.db.execute("INSERT INTO usage_day VALUES(?,1) ON CONFLICT(day) DO UPDATE SET calls=calls+1",
+                        ((self.now or datetime.now(UTC)).date().isoformat(),))
         self.db.commit()
         return data
 
@@ -143,7 +171,7 @@ def save_sighting(db, mmsi: int, data: dict, now: datetime) -> dict | None:
     if arrival and not (when < arrival < when + timedelta(days=60)):
         arrival = None   # stale: crews often forget to update it
     new = {"mmsi": mmsi, "time": when, "lat": lat, "lon": lon, "sog": pos.get("sog"),
-           "nav_status": pos.get("nav_status")}
+           "nav_status": pos.get("nav_status"), "eta": arrival}
     measure(db, new)
     db.execute("INSERT OR REPLACE INTO sighting VALUES(?,?,?,?,?,?,?,?,?,?)",
                (mmsi, when.isoformat(), lat, lon, pos.get("sog"), pos.get("cog"), pos.get("nav_status"),
@@ -159,8 +187,8 @@ def latest(db, mmsi: int) -> dict | None:
 
 def as_sighting(row) -> dict:
     return {"mmsi": row["mmsi"], "time": parse_time(row["seen_at"]), "lat": row["lat"], "lon": row["lon"],
-            "sog": row["sog"], "nav_status": row["nav_status"], "destination": row["destination"],
-            "dest_xy": locate(row["dest_code"]), "eta": parse_time(row["eta"])}
+            "sog": row["sog"], "cog": row["cog"], "nav_status": row["nav_status"], "destination": row["destination"],
+            "dest_code": row["dest_code"], "dest_xy": locate(row["dest_code"]), "eta": parse_time(row["eta"])}
 
 
 def measure(db, new: dict) -> None:
@@ -191,14 +219,18 @@ def poll(names: list[str], db, api: VesselApi, now: datetime | None = None, say=
                    "next_check=CASE WHEN ship.mmsi IS excluded.mmsi THEN ship.next_check END, "
                    "mmsi=excluded.mmsi, state='ok', detail=''", (name, mmsi))
     db.commit()
-    # Spread what is left of the quota over the rest of the month.
-    first_of_next = (now.replace(day=1) + timedelta(days=32)).replace(day=1)
-    days_left = max((first_of_next.date() - now.date()).days, 1)
-    today_cap = max(3, -(-(api.limit - api.used()) // days_left))
+    # Spread what is left of the quota over the days until it frees up.
+    used, days_left = lookups_used(db, now)
+    today = db.execute("SELECT calls FROM usage_day WHERE day=?", (now.date().isoformat(),)).fetchone()
+    today = today["calls"] if today else 0
+    if used == today:                                # first day: allow the one-off name searches
+        today_cap = max(35 - today, 0)
+    else:
+        today_cap = max(max(4, -(-(api.limit - used + today) // days_left)) - today, 0)
     start, saved = api.used(), 0
     for name in names:
         if api.used() - start >= today_cap:
-            say(f"Today's share of the monthly quota is used ({today_cap}).")
+            say("Today's share of the lookups is used. The rest of the ships wait until tomorrow.")
             break
         row = db.execute("SELECT * FROM ship WHERE name=?", (name,)).fetchone()
         if row and row["next_check"] and parse_time(row["next_check"]) > now:
@@ -226,9 +258,9 @@ def poll(names: list[str], db, api: VesselApi, now: datetime | None = None, say=
             say(f"{name}: out of coastal range")
         # A miss is free, so look again soon. A hit costs one lookup.
         db.execute("UPDATE ship SET next_check=? WHERE name=?",
-                   ((now + (timedelta(hours=46) if data else timedelta(hours=11))).isoformat(), name))
+                   ((next_look(seen, now) if seen or not data else now + timedelta(hours=46)).isoformat(), name))
         db.commit()
-    say(f"Lookups used this month: {api.used()} of {api.limit}")
+    say(f"Lookups used in the last 31 days: {api.used()} of {api.limit}")
     return saved
 
 

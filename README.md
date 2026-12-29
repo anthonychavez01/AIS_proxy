@@ -19,8 +19,21 @@ how far off it could be.
    ```
 
    Do this again whenever you export a new file.
-3. Double-click `start.bat`. The map opens at http://localhost:8050 and can only
-   be reached from this computer.
+3. Start the web app:
+
+   ```
+   python app.py
+   ```
+
+   It opens http://localhost:8050 and can only be reached from this computer.
+
+## Reading the map
+
+One marker is one ship, coloured by shipping line. The map shows the 10 lines
+carrying most of your containers (`SHIPPING_LINES` in `.env`). Arrows are under
+way, round dots are stopped or due in port. **A dark ring means the ship was
+really seen by coastal AIS; no ring means an estimate from dates.** Click a ship
+for its route and containers. Search finds every container, shown or not.
 
 ## Turn on ship sightings
 
@@ -29,6 +42,7 @@ how far off it could be.
 3. Restart. Leave it running: it looks up ships every 6 hours and spreads the
    monthly lookups out.
 
+Ships seen on another trip are dropped, and their place goes to the next ship.
 It follows the 15 ships carrying the most of your containers. Ships that look
 like feeders are skipped, because the container has usually moved to another
 ship. `python -m tracker poll` runs one round now and prints what happened.

@@ -45,6 +45,17 @@ def locate(code: str | None):
     return _tables()[0].get(code)
 
 
+@lru_cache(maxsize=1)
+def _labels():
+    from searoute.data.ports_dict import node_list
+
+    return {p["port"]: p.get("name") for p in node_list.values() if p.get("port")}
+
+
+def port_name(code: str | None) -> str | None:
+    return _labels().get(code or "")
+
+
 def parse_destination(text: str | None) -> str | None:
     """Read the free-text destination a crew types into AIS.
 

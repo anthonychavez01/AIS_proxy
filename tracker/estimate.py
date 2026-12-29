@@ -102,6 +102,10 @@ def shipment(s: dict, sighting: dict | None, shuttle: bool, now: datetime) -> di
         out["status"] = "planned"
     elif now >= eta + timedelta(days=1):
         out["status"] = "due"
+    if (eta - start).days > c.MAX_TRIP_DAYS:
+        out["status"] = "unmapped"
+        out["notes"].append("bad_dates")
+        return out
     if not s["pol_xy"] or not s["pod_xy"]:
         out["status"] = "unmapped"
         out["notes"].append("unmapped")
@@ -163,6 +167,12 @@ def shipment(s: dict, sighting: dict | None, shuttle: bool, now: datetime) -> di
     if near.distance_from(here) > c.OFF_ROUTE_NM:
         out["notes"].append("ship_elsewhere")
         return out
+    if sighting.get("dest_xy") and sighting["time"] - start > timedelta(days=7):
+        # A week out, the ship's next port must lie further along the lane.
+        # If not, it has finished this trip and is on another one.
+        if near.nearest(sighting["dest_xy"])[1] < near.nearest(here)[1] + 50:
+            out["notes"].append("ship_other_trip")
+            return out
     dest, dest_eta, err = s["pod_xy"], eta if eta_ok else None, c.ETA_ERR_H
     if sighting.get("dest_xy") and sighting.get("eta") and sighting["eta"] > sighting["time"]:
         dest, dest_eta, err = sighting["dest_xy"], sighting["eta"], c.SHIP_ETA_ERR_H

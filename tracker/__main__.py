@@ -39,8 +39,9 @@ def main():
         shipments, problems = state.load_shipments()
         for problem in problems:
             print(problem)
+        now = live.datetime.now(live.UTC)
         try:
-            live.poll(state.watchlist(shipments, live.datetime.now(live.UTC)), db, api)
+            live.poll(state.watchlist(shipments, now, state.finished_ships(shipments, db, now)), db, api)
         except live.ApiProblem as err:
             raise SystemExit(f"Stopped: {err}")
     else:

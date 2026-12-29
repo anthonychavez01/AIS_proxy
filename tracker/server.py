@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import mimetypes
+import sys
 import threading
 import time
 import webbrowser
@@ -63,7 +64,8 @@ def poll_forever(interval_h=6.0):
                 print("No VESSELAPI_KEY in .env, so positions come from the schedule only.")
                 return
             shipments, _ = state.load_shipments()
-            names = state.watchlist(shipments, live.datetime.now(live.UTC))
+            now = live.datetime.now(live.UTC)
+            names = state.watchlist(shipments, now, state.finished_ships(shipments, db, now))
             live.poll(names, db, api)
             _cache["at"] = 0.0
         except live.ApiProblem as err:
@@ -77,7 +79,14 @@ def poll_forever(interval_h=6.0):
 
 def serve(port=8050, open_browser=False):
     mimetypes.add_type("text/javascript", ".js")   # Windows sometimes has this wrong
-    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    if sys.platform == "win32":
+        # Windows would otherwise let two copies share the port, and the old
+        # one could keep answering.
+        ThreadingHTTPServer.allow_reuse_address = False
+    try:
+        server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    except OSError:
+        raise SystemExit(f"Port {port} is in use. The app is probably running in another window: close that one first.")
     threading.Thread(target=poll_forever, daemon=True).start()
     print(f"Map: http://localhost:{port}   (Ctrl+C to stop)")
     if open_browser:

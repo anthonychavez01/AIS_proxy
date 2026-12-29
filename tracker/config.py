@@ -26,6 +26,7 @@ PACE_ERR = 0.10               # uneven progress, as a share of distance
 PACE_ERR_TRANSSHIP = 0.25     # same, when cargo probably changes ship
 SHIP_SPEED_ERR = 2.0          # knots, when projecting a sighted ship
 FRESH_H = 3.0                 # a sighting this new is shown as "seen"
+MAX_TRIP_DAYS = 150           # longer than this is a typing error in the dates
 OFF_ROUTE_NM = 400.0          # further than this from the lane: wrong ship
 
 

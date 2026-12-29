@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from tracker import config, estimate, extract, live, ports, routes, state  # noqa: E402
+from tracker import config, estimate, extract, lines, live, ports, routes, state  # noqa: E402
 
 UTC = timezone.utc
 NOW = datetime(2026, 12, 29, 12, tzinfo=UTC)
@@ -100,6 +100,17 @@ class Estimates(unittest.TestCase):
         old = estimate.shipment(ship(), sighting(time=NOW - timedelta(days=30)), False, NOW)
         self.assertIn("sighting_old", old["notes"])
 
+    def test_ship_on_another_trip(self):
+        s = ship(etd=NOW - timedelta(days=12), eta=NOW + timedelta(days=8))
+        back = estimate.shipment(s, sighting(dest_xy=NSA, eta=NOW + timedelta(days=1)), False, NOW)
+        self.assertEqual(back["basis"], "schedule")
+        self.assertIn("ship_other_trip", back["notes"])
+        onward = estimate.shipment(s, sighting(dest_xy=ports.locate("SAJED"), eta=NOW + timedelta(days=4)), False, NOW)
+        self.assertEqual(onward["basis"], "projected")
+
+    def test_dates_too_far_apart(self):
+        self.assertIn("bad_dates", estimate.shipment(ship(eta=NOW + timedelta(days=400)), None, False, NOW)["notes"])
+
     def test_anchored_ship_stays(self):
         e = estimate.shipment(ship(), sighting(nav_status=1, sog=0.1), False, NOW)
         self.assertEqual((e["lat"], e["lon"]), (16.0, 63.0))
@@ -170,9 +181,20 @@ class Live(unittest.TestCase):
         self.assertEqual((saved, self.api.used()), (0, 1))
 
     def test_quota_is_never_passed(self):
-        self.db.execute("INSERT INTO usage VALUES('2026-12',140)")
+        self.db.execute("INSERT INTO usage_day VALUES('2026-12-10',140)")
         with self.assertRaises(live.ApiProblem):
             self.poll([])
+
+    def test_quota_window_ignores_the_calendar_month(self):
+        self.db.execute("INSERT INTO usage_day VALUES('2026-12-29',100)")
+        self.assertEqual(live.lookups_used(self.db, datetime(2027, 1, 5, tzinfo=UTC)), (100, 24))
+        self.assertEqual(live.lookups_used(self.db, datetime(2027, 1, 30, tzinfo=UTC)), (0, 31))
+
+    def test_known_plan_means_fewer_lookups(self):
+        hours = lambda eta: (live.next_look({"eta": eta}, NOW) - NOW).total_seconds() / 3600
+        self.assertEqual(hours(NOW + timedelta(days=10)), 94)
+        self.assertEqual(hours(NOW + timedelta(days=2)), 60)
+        self.assertEqual(hours(None), 70)
 
     def test_bad_key_is_explained(self):
         with self.assertRaisesRegex(live.ApiProblem, "key"):
@@ -182,10 +204,33 @@ class Live(unittest.TestCase):
         self.poll([reply(self.found), reply(self.where)])
         later = json.loads(json.dumps(self.where))
         later["vesselPosition"].update(timestamp="2026-12-30T12:00:00Z", latitude=13.0, longitude=52.0)
-        self.poll([reply(later)], NOW + timedelta(days=2))
+        self.poll([reply(later)], NOW + timedelta(days=4))
         row = self.db.execute("SELECT * FROM accuracy").fetchone()
         self.assertEqual(row["gap_h"], 48)
         self.assertLess(row["error_nm"], 300)
+
+
+class Fleet(unittest.TestCase):
+    def item(self, **kw):
+        base = dict(id="1", vessel="A", status="at_sea", line_id="msc", containers=["x"], start="2026-12-20", basis="schedule",
+                    lat=10.0, lon=60.0, moving=True, course=90, spread_nm=500)
+        return {**base, **kw}
+
+    def test_line_names(self):
+        for text, key in (("MEDITERRANEAN SHIPPING COMPANY", "msc"), ("CMA-CGM SHIPPING AGENCIES INDIA LTD", "cma"),
+                          ("HAPAG-LLOYD AGENCY LLC", "hapag"), ("SAMSARA SHIPPING PVT LTD.", None), ("", None)):
+            self.assertEqual(lines.line_of(text), key, text)
+
+    def test_one_marker_with_every_container(self):
+        items = [self.item(), self.item(id="2", line_id=None, containers=["y", "z"], start="2026-12-25", lat=12.0),
+                 self.item(id="3", vessel="B", line_id="zim")]
+        ships = state.fleet(items, {}, {"msc"}, NOW, lambda r: 0)
+        self.assertEqual([(s["name"], s["line"], s["boxes"], s["lat"]) for s in ships], [("A", "msc", 3, 12.0)])
+
+    def test_sighting_beats_the_schedule(self):
+        seen = sighting(lat=-34.0, lon=18.0, time=NOW - timedelta(hours=2), mmsi=1, cog=300, destination="X", dest_code=None)
+        s = state.fleet([self.item()], {"A": seen}, {"msc"}, NOW, lambda r: 0)[0]
+        self.assertEqual((s["basis"], s["lat"], s["course"], s["on_trip"]), ("seen", -34.0, 300, []))
 
 
 class Updates(unittest.TestCase):

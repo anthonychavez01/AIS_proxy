@@ -43,15 +43,27 @@ class Route:
                 return (a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1]))
         return self.points[-1]
 
+    def course(self, nm: float) -> float:
+        """Compass direction of travel at this distance along the route."""
+        a, b = self.at(min(nm, self.length - 6)), self.at(min(nm, self.length - 6) + 5)
+        lat1, lat2, dlon = math.radians(a[0]), math.radians(b[0]), math.radians(b[1] - a[1])
+        y = math.sin(dlon) * math.cos(lat2)
+        x = math.cos(lat1) * math.sin(lat2) - math.sin(lat1) * math.cos(lat2) * math.cos(dlon)
+        return math.degrees(math.atan2(y, x)) % 360
+
     def between(self, start: float, end: float):
         start, end = max(start, 0.0), min(end, self.length)
         inner = [p for p, m in zip(self.points, self.marks) if start < m < end]
         return [self.at(start), *inner, self.at(end)]
 
-    def distance_from(self, point) -> float:
-        """Nearest approach, sampled every 25 nm."""
+    def nearest(self, point) -> tuple[float, float]:
+        """(distance off the lane, distance along it), sampled every 25 nm."""
         steps = max(1, int(self.length // 25))
-        return min(distance_nm(point, self.at(self.length * i / steps)) for i in range(steps + 1))
+        marks = (self.length * i / steps for i in range(steps + 1))
+        return min((distance_nm(point, self.at(m)), m) for m in marks)
+
+    def distance_from(self, point) -> float:
+        return self.nearest(point)[0]
 
 
 @lru_cache(maxsize=4096)
