@@ -1,0 +1,26 @@
+code,use_code,lat,lon,note
+INPNO,INNSA,,,Nhava Sheva terminal
+INHAZ,,21.08,72.63,Hazira
+INGGV,,17.62,83.25,Gangavaram
+USNOR,USORF,,,Norfolk VA (USNOR is North SC)
+USNWK,USNYC,,,Newark terminals
+USJKV,USJAX,,,Jacksonville
+CNXGG,CNTSN,,,Xingang is Tianjin's port
+CNDXG,CNDLC,,,Dalian Xingang
+CNNBO,,29.93,121.95,Ningbo Beilun
+CNLIH,CNCAN,,,Lianhuashan (Guangzhou)
+VNCAL,VNSGN,,,Cat Lai
+MGTMM,MGTOA,,,Tamatave is Toamasina
+CAMNL,CAMTR,,,Montreal
+MYPKL,MYPKG,,,Port Klang
+PHMNN,PHMNL,,,Manila North
+MAPTM,,35.89,-5.50,Tanger Med
+JOAQJ,,29.48,34.99,Aqaba
+SADMM,,26.50,50.20,Dammam
+LYKHO,,32.68,14.24,Khoms
+ITNAL,ITNAP,,,Naples
+ITVEP,ITVCE,,,Venice
+ITSPZ,ITSPE,,,Coded Spezzano Albanese; assumed La Spezia
+DEANT,BEANR,,,Port name says Antwerpen
+GBMME,GBTEE,,,Teesside
+ECDUN,ECGYE,,,Duran is next to Guayaquil

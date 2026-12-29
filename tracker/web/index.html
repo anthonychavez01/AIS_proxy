@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Shipment map</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="vendor/leaflet.css">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<aside>
+  <header>
+    <h1>Shipment map</h1>
+    <p id="summary">Loading…</p>
+  </header>
+  <div id="listView">
+    <div class="tools">
+      <label class="sr" for="q">Search</label>
+      <input id="q" type="search" placeholder="Container, ship, port or carrier" autocomplete="off">
+      <div id="tabs" role="group" aria-label="Status"></div>
+    </div>
+    <ul id="list"></ul>
+  </div>
+  <div id="detail" hidden></div>
+</aside>
+<main>
+  <div id="map"></div>
+  <div id="legend">
+    <span><i class="dot seen"></i>Seen in the last 3 hours</span>
+    <span><i class="dot projected"></i>Moved on from last sighting</span>
+    <span><i class="dot schedule"></i>From dates only</span>
+  </div>
+</main>
+<script src="vendor/leaflet.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

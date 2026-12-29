@@ -1,0 +1,18 @@
+# Business data: never commit. Add nothing here back to git.
+/data/*
+!/data/.gitkeep
+*.xlsx
+*.xls
+*.xlsm
+*.csv
+!/tracker/port_fixes.csv
+
+# Secrets
+.env
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/

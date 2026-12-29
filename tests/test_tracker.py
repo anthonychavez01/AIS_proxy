@@ -1,0 +1,205 @@
+"""Run:  python -m unittest discover tests"""
+import io
+import json
+import sys
+import unittest
+import urllib.error
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from tracker import config, estimate, extract, live, ports, routes, state  # noqa: E402
+
+UTC = timezone.utc
+NOW = datetime(2026, 12, 29, 12, tzinfo=UTC)
+NSA, RTM = ports.locate("INNSA"), ports.locate("NLRTM")
+
+
+def ship(**kw):
+    base = dict(vessel="TEST SHIP", pol_xy=NSA, pod_xy=RTM, etd=NOW - timedelta(days=5), atd=None,
+                eta=NOW + timedelta(days=12))
+    return {**base, **kw}
+
+
+def sighting(**kw):
+    base = dict(lat=16.0, lon=63.0, sog=16.0, nav_status=0, time=NOW - timedelta(days=1), eta=None, dest_xy=None)
+    return {**base, **kw}
+
+
+class Extract(unittest.TestCase):
+    def test_check_digit(self):
+        self.assertTrue(extract.valid_container("CSQU3054383"))   # the ISO 6346 worked example
+        self.assertFalse(extract.valid_container("CSQU3054384"))
+
+    def test_placeholders_and_lists(self):
+        self.assertEqual(extract.find_containers("AIR / ABCD1234567"), [])
+        self.assertEqual(extract.find_containers("CSQU 305438-3 CSQU3054383"), ["CSQU3054383"])
+
+    def test_ship_names(self):
+        self.assertEqual(extract.clean_ship(" MV  Ever  Learned"), "EVER LEARNED")
+        for junk in ("DUMMY", "DUMMY FEEDER", "-", None, "TBA"):
+            self.assertEqual(extract.clean_ship(junk), "")
+
+    def test_shuttle(self):
+        today = date(2026, 12, 29)
+        rows = [dict(ship="SHUTTLE", voyage=str(i), region="ASIA", etd=today - timedelta(days=7 * i)) for i in range(6)]
+        rows += [dict(ship="LINER", voyage="1", region="EUROPE", etd=today)] * 9
+        found = extract.shuttle_ships(rows, today)
+        self.assertTrue(found["SHUTTLE"]["shuttle"])
+        self.assertFalse(found["LINER"]["shuttle"])
+
+
+class Routes(unittest.TestCase):
+    def test_suez_and_cape(self):
+        both = routes.options(NSA, RTM)
+        self.assertAlmostEqual(both["suez"].length, 6362, delta=60)
+        self.assertAlmostEqual(both["cape"].length, 10830, delta=100)
+
+    def test_pacific_stays_in_one_piece(self):
+        path = next(iter(routes.options(ports.locate("CNSHA"), ports.locate("USLAX")).values()))
+        jumps = [abs(b[1] - a[1]) for a, b in zip(path.points, path.points[1:])]
+        self.assertLess(max(jumps), 180)
+
+    def test_along(self):
+        r = routes.Route([(0, 0), (0, 10)])
+        self.assertAlmostEqual(r.at(r.length / 2)[1], 5, places=3)
+        self.assertEqual(r.at(1e9), (0, 10))
+
+
+class Estimates(unittest.TestCase):
+    def test_eta_picks_the_route(self):
+        self.assertEqual(estimate.shipment(ship(), None, False, NOW)["path"], "suez")
+        late = estimate.shipment(ship(eta=NOW + timedelta(days=25)), None, False, NOW)
+        self.assertEqual(late["path"], "cape")
+        self.assertIn("route_unsure", late["notes"])
+
+    def test_default_eta_is_ignored(self):
+        s = ship(etd=datetime(2026, 12, 20, 12, tzinfo=UTC), eta=datetime(2027, 1, 20, 12, tzinfo=UTC))
+        e = estimate.shipment(s, None, False, NOW)
+        self.assertIn("eta_placeholder", e["notes"])
+        self.assertEqual(e["knots"], config.DEFAULT_KNOTS)
+        self.assertNotIn("eta_placeholder", estimate.shipment({**s, "confirmed": True}, None, False, NOW)["notes"])
+
+    def test_impossible_eta_is_ignored(self):
+        self.assertIn("eta_impossible", estimate.shipment(ship(eta=NOW + timedelta(days=1)), None, False, NOW)["notes"])
+
+    def test_sighting_moves_the_ship(self):
+        e = estimate.shipment(ship(), sighting(), False, NOW)
+        self.assertEqual(e["basis"], "projected")
+        moved = routes.distance_nm((16.0, 63.0), (e["lat"], e["lon"]))
+        self.assertTrue(200 < moved < 552, moved)
+        fresh = estimate.shipment(ship(), sighting(time=NOW - timedelta(hours=1)), False, NOW)
+        self.assertEqual((fresh["basis"], fresh["lat"], fresh["lon"]), ("seen", 16.0, 63.0))
+
+    def test_sightings_that_must_not_be_used(self):
+        self.assertEqual(estimate.shipment(ship(), sighting(), True, NOW)["basis"], "schedule")
+        far = estimate.shipment(ship(), sighting(lat=-30.0, lon=150.0), False, NOW)
+        self.assertEqual(far["basis"], "schedule")
+        self.assertIn("ship_elsewhere", far["notes"])
+        old = estimate.shipment(ship(), sighting(time=NOW - timedelta(days=30)), False, NOW)
+        self.assertIn("sighting_old", old["notes"])
+
+    def test_anchored_ship_stays(self):
+        e = estimate.shipment(ship(), sighting(nav_status=1, sog=0.1), False, NOW)
+        self.assertEqual((e["lat"], e["lon"]), (16.0, 63.0))
+        self.assertIn("stopped", e["notes"])
+
+    def test_error_shrinks_near_the_eta(self):
+        def spread(days):
+            seen = sighting(dest_xy=RTM, eta=NOW + timedelta(days=16))
+            return estimate.project_ship(seen, RTM, seen["eta"], 12, seen["time"] + timedelta(days=days))["spread_nm"]
+        self.assertLess(spread(1), spread(8))
+        self.assertLess(spread(16.5), spread(8))
+
+
+class Destinations(unittest.TestCase):
+    def test_crew_text(self):
+        for text, code in (("INNSA", "INNSA"), ("IN NSA", "INNSA"), ("LKCMB>INNSA", "INNSA"),
+                           ("IN NSA >> AE JEA", "AEJEA"), ("ROTTERDAM", "NLRTM"), ("FOR ORDERS", None), (None, None)):
+            self.assertEqual(ports.parse_destination(text), code, text)
+
+
+def reply(payload):
+    body = io.BytesIO(json.dumps(payload).encode())
+    body.__enter__, body.__exit__ = lambda: body, lambda *a: None
+    out = mock.MagicMock()
+    out.__enter__.return_value = body
+    return out
+
+
+class Live(unittest.TestCase):
+    def setUp(self):
+        self.db = live.connect(":memory:")
+        self.api = live.VesselApi("k", self.db, 140, NOW)
+        patch = mock.patch.object(config, "OVERRIDES", Path("does-not-exist.csv"))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def tearDown(self):
+        self.db.close()
+
+    def poll(self, answers, now=NOW, names=("EVER LEARNED",)):
+        with mock.patch("urllib.request.urlopen", side_effect=answers) as opened:
+            saved = live.poll(list(names), self.db, self.api, now, say=lambda *_: None)
+        return saved, opened
+
+    found = {"vessels": [{"name": "EVER LEARNED", "mmsi": 111111111, "vessel_type": "Container Ship"},
+                         {"name": "EVER LEARNED II", "mmsi": 222222222, "vessel_type": "Container Ship"}]}
+    where = {"vesselPosition": {"mmsi": 111111111, "latitude": 16.0, "longitude": 63.0, "sog": 16.0, "nav_status": 0,
+                                "timestamp": "2026-12-28T12:00:00.123456789Z"},
+             "vesselEta": {"destination": "NL RTM", "eta": "2027-01-10T06:00:00Z"}}
+
+    def test_match_and_save(self):
+        saved, opened = self.poll([reply(self.found), reply(self.where)])
+        self.assertEqual((saved, self.api.used()), (1, 2))
+        self.assertEqual(opened.call_args[0][0].get_header("Authorization"), "Bearer k")
+        seen = live.latest(self.db, 111111111)
+        self.assertEqual((seen["dest_xy"], seen["time"]), (RTM, datetime(2026, 12, 28, 12, tzinfo=UTC)))
+        self.assertEqual(self.poll([])[1].call_count, 0)   # not due again yet
+
+    def test_two_ships_with_one_name(self):
+        twins = {"vessels": [dict(self.found["vessels"][0], mmsi=m) for m in (111111111, 333333333)]}
+        self.poll([reply(twins)])
+        row = self.db.execute("SELECT * FROM ship").fetchone()
+        self.assertEqual((row["state"], row["mmsi"]), ("ambiguous", None))
+
+    def test_not_found_is_free(self):
+        gone = urllib.error.HTTPError("u", 404, "no", {}, None)
+        saved, _ = self.poll([reply(self.found), gone])
+        self.assertEqual((saved, self.api.used()), (0, 1))
+
+    def test_quota_is_never_passed(self):
+        self.db.execute("INSERT INTO usage VALUES('2026-12',140)")
+        with self.assertRaises(live.ApiProblem):
+            self.poll([])
+
+    def test_bad_key_is_explained(self):
+        with self.assertRaisesRegex(live.ApiProblem, "key"):
+            self.poll([urllib.error.HTTPError("u", 401, "no", {}, None)])
+
+    def test_accuracy_is_recorded(self):
+        self.poll([reply(self.found), reply(self.where)])
+        later = json.loads(json.dumps(self.where))
+        later["vesselPosition"].update(timestamp="2026-12-30T12:00:00Z", latitude=13.0, longitude=52.0)
+        self.poll([reply(later)], NOW + timedelta(days=2))
+        row = self.db.execute("SELECT * FROM accuracy").fetchone()
+        self.assertEqual(row["gap_h"], 48)
+        self.assertLess(row["error_nm"], 300)
+
+
+class Updates(unittest.TestCase):
+    def test_container_is_split_out(self):
+        row = dict(id="1", containers=["CSQU3054383", "MSKU7799553"], vessel="OLD", voyage="1", pol="INNSA", pol_name="x",
+                   pod="NLRTM", pod_name="y", etd=NOW, eta=NOW + timedelta(days=20), atd=None, confirmed=False)
+        update = {"container": "CSQU3054383", "vessel": "New Ship", "from_port": "LKCMB", "departed": "2027-01-02",
+                  "next_port": "", "eta": "20-01-2027"}
+        with mock.patch.object(state, "read_csv", return_value=[update, {"container": "nonsense"}]):
+            rows, problems = state.apply_updates([row])
+        self.assertEqual([r["vessel"] for r in rows], ["OLD", "NEW SHIP"])
+        self.assertEqual((rows[1]["pol"], rows[1]["eta"].day, rows[0]["containers"]), ("LKCMB", 20, ["MSKU7799553"]))
+        self.assertEqual(len(problems), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
