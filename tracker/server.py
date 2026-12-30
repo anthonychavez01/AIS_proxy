@@ -9,10 +9,11 @@ import time
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import config, live, state
+from . import accuracy, config, live, ports, state, updates
 
 _cache = {"at": 0.0, "body": b""}
 _lock = threading.Lock()
+_wake = threading.Event()      # set when an update names a ship worth looking up
 
 
 def current_state() -> bytes:
@@ -35,12 +36,41 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as err:
                 self.log_error("state failed: %r", err)
                 return self.reply(500, json.dumps({"error": str(err)}).encode(), "application/json")
+        if path == "/api/ports":
+            return self.reply(200, json.dumps(ports.choices()).encode(), "application/json")
         root = config.WEB.resolve()
         target = (root / (path.lstrip("/") or "index.html")).resolve()
         if root not in target.parents or not target.is_file():
             return self.reply(404, b"Not found", "text/plain")
         kind = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
         self.reply(200, target.read_bytes(), {"text/javascript": "text/javascript"}.get(kind, kind))
+
+    def do_POST(self):
+        """Save or remove an update. Only the app's own page may do this."""
+        host = self.headers.get("Host") or ""
+        if host.split(":")[0] not in ("localhost", "127.0.0.1") or self.headers.get("Origin") != f"http://{host}" \
+                or (self.headers.get("Content-Type") or "").split(";")[0] != "application/json":
+            return self.reply(403, b"Forbidden", "text/plain")
+        action = {"/api/update": True, "/api/update/remove": False}.get(self.path)
+        if action is None:
+            return self.reply(404, b"Not found", "text/plain")
+        try:
+            size = int(self.headers.get("Content-Length") or 0)
+            if not 0 < size <= 65536:
+                raise updates.Rejected("That request is too large.")
+            form = json.loads(self.rfile.read(size))
+            if not isinstance(form, dict):
+                raise ValueError
+            boxes = updates.save(form, state.load_shipments()[0]) if action else updates.remove(form)
+        except updates.Rejected as err:
+            return self.reply(400, json.dumps({"error": str(err)}).encode(), "application/json")
+        except (ValueError, UnicodeDecodeError):
+            return self.reply(400, b'{"error": "The form could not be read."}', "application/json")
+        except OSError as err:
+            return self.reply(500, json.dumps({"error": f"The update could not be saved: {err}"}).encode(), "application/json")
+        _cache["at"] = 0.0
+        _wake.set()
+        self.reply(200, json.dumps({"containers": boxes}).encode(), "application/json")
 
     def reply(self, code, body, kind):
         self.send_response(code)
@@ -59,14 +89,17 @@ def poll_forever(interval_h=6.0):
     while True:
         db = live.connect()
         try:
+            shipments, _ = state.load_shipments()
+            accuracy.record(db, shipments)
+            _cache["at"] = 0.0
             api = live.client(db)
             if api is None:
                 print("No VESSELAPI_KEY in .env, so positions come from the schedule only.")
                 return
-            shipments, _ = state.load_shipments()
             now = live.datetime.now(live.UTC)
             names = state.watchlist(shipments, now, state.finished_ships(shipments, db, now))
             live.poll(names, db, api)
+            accuracy.record(db, shipments)
             _cache["at"] = 0.0
         except live.ApiProblem as err:
             print(f"Live lookup stopped: {err}")
@@ -74,7 +107,9 @@ def poll_forever(interval_h=6.0):
             print(f"Live lookup failed: {err!r}")
         finally:
             db.close()
-        time.sleep(interval_h * 3600)
+        if _wake.wait(interval_h * 3600):
+            time.sleep(20)      # let a run of updates finish first
+            _wake.clear()
 
 
 def serve(port=8050, open_browser=False):

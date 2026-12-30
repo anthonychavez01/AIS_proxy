@@ -56,6 +56,21 @@ def port_name(code: str | None) -> str | None:
     return _labels().get(code or "")
 
 
+def choices() -> list[list[str]]:
+    """Every seaport we can place, as [code, name]."""
+    return sorted(([c, n] for c, n in _labels().items() if n and c not in INLAND), key=lambda p: p[1])
+
+
+def find_port(text: str | None) -> str | None:
+    """A code from what a person types: 'LKCMB', 'LKCMB Colombo' or 'Colombo'."""
+    text = (text or "").strip().upper()
+    first = text.split(" ")[0]
+    if len(first) == 5 and locate(first):
+        return first
+    same = {c for c, n in _labels().items() if _norm(n) == _norm(text) and locate(c)}
+    return same.pop() if len(same) == 1 else None
+
+
 def parse_destination(text: str | None) -> str | None:
     """Read the free-text destination a crew types into AIS.
 

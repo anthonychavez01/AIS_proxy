@@ -19,18 +19,24 @@
       role="combobox" aria-expanded="false" aria-controls="results" aria-autocomplete="list">
     <ul id="results" role="listbox" aria-label="Search results" hidden></ul>
   </div>
+  <nav id="views" class="card" aria-label="Views">
+    <button data-view="todo">Needs an update<span class="n" id="todoCount"></span></button>
+    <button data-view="accuracy">Accuracy<span class="n" id="missNow"></span></button>
+  </nav>
   <section id="key" class="card" aria-label="Shipping lines">
     <div class="keyhead"><h1>Shipping lines</h1><button id="all" hidden>Show all</button></div>
     <ul id="lines"><li class="wait"></li><li class="wait"></li><li class="wait"></li></ul>
     <p class="marks">
-      <span><svg viewBox="-9 -9 18 18" class="mark"><circle r="7.5" class="ring"/><path d="M0-8.5C2.6-4.5 4 1 4.2 7L0 4.9-4.2 7C-4 1-2.6-4.5 0-8.5Z"/></svg>Seen by AIS</span>
+      <span><svg viewBox="-9 -9 18 18" class="mark"><circle r="7.5" class="ring"/><path d="M0-8.5C2.6-4.5 4 1 4.2 7L0 4.9-4.2 7C-4 1-2.6-4.5 0-8.5Z"/></svg>Ship seen by AIS</span>
       <span><svg viewBox="-9 -9 18 18" class="mark"><path d="M0-8.5C2.6-4.5 4 1 4.2 7L0 4.9-4.2 7C-4 1-2.6-4.5 0-8.5Z"/></svg>Estimated</span>
       <span><svg viewBox="-9 -9 18 18" class="mark"><circle r="3.6"/></svg>Stopped or due</span>
+      <span><svg viewBox="-9 -9 18 18" class="mark hollow"><path d="M0-8.5C2.6-4.5 4 1 4.2 7L0 4.9-4.2 7C-4 1-2.6-4.5 0-8.5Z"/></svg>Hollow: containers probably on another ship</span>
     </p>
   </section>
 </div>
 
 <aside id="panel" class="card" aria-live="polite" hidden></aside>
+<datalist id="ports"></datalist>
 <p id="status" role="status">Loading ships…</p>
 
 <script src="vendor/leaflet.js"></script>

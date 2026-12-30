@@ -32,7 +32,8 @@ how far off it could be.
 One marker is one ship, coloured by shipping line. The map shows the 10 lines
 carrying most of your containers (`SHIPPING_LINES` in `.env`). Arrows are under
 way, round dots are stopped or due in port. **A dark ring means the ship was
-really seen by coastal AIS; no ring means an estimate from dates.** Click a ship
+really seen by coastal AIS; no ring means an estimate from dates.** A hollow marker
+means your containers have probably moved to another ship. Click a ship
 for its route and containers. Search finds every container, shown or not.
 
 ## Turn on ship sightings
@@ -49,16 +50,26 @@ ship. `python -m tracker poll` runs one round now and prints what happened.
 
 ## Correct it with what the shipping line says
 
-These optional files go in `data/`. Edit them in Excel and save as CSV.
+**This improves the map more than anything else.** Open **Needs an update** and
+work from the top: the largest gains come first. For each shipment the app opens
+the line's own tracking page with the container number copied. Type in the
+current ship, next port and ETA, and save. **Undo update** goes back to the file.
+Ships you confirm are first in line for an AIS lookup.
+
+Updates are kept in `data/updates.csv`, which you can also edit in Excel (close
+it before saving in the app). Two more optional files go in `data/`:
 
 | File | Columns | Use |
 |---|---|---|
-| `updates.csv` | `container,vessel,from_port,departed,next_port,eta` | The current ship, ports and dates from the line's website. Only `container` is required. Dates as `2027-01-15`, ports as codes such as `LKCMB`. |
 | `watchlist.csv` | `vessel` | Follow exactly these ships instead of the automatic 15. |
 | `vessel_ids.csv` | `vessel,mmsi` | Settle it when two ships share a name, or the name in the file is misspelled. |
 
-**This is the best way to improve the map.** A confirmed next port and ETA is
-worth more than any formula.
+## Check how accurate it is
+
+**Accuracy** compares every AIS sighting with what the dates alone would have
+said. It shows how many ships were still on the trip in your file, the typical
+error, and the error after an update from the shipping line. The ranges on the
+map widen or narrow to match once five ships have been checked.
 
 ## How a position is worked out
 
@@ -72,9 +83,7 @@ ETAs that look like defaults (exactly one month after departure, or a month-end
 shared by many jobs) or that no ship could meet are ignored, and 15 knots is
 used. When the dates fit both Suez and the Cape, both are shown.
 
-The error ranges are assumptions, listed at the top of `tracker/config.py`.
-`python -m tracker accuracy` compares past estimates with later sightings, so
-you can replace them with real figures.
+The starting assumptions are at the top of `tracker/config.py`.
 
 ## Privacy
 

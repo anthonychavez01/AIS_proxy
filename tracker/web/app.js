@@ -3,6 +3,7 @@ const $ = id => document.getElementById(id);
 const esc = v => String(v ?? "").replace(/[&<>"']/g, c => "&#" + c.charCodeAt(0) + ";");
 const day = iso => new Date(iso).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" });
 const num = n => Math.round(n).toLocaleString("en-IN");
+const rough = n => num(n >= 1000 ? Math.round(n / 100) * 100 : Math.round(n / 10) * 10);
 const count = (n, one) => `${num(n)} ${one}${n === 1 ? "" : "s"}`;
 const ago = h => h < 1 ? `${Math.max(1, Math.round(h * 60))} minutes ago` : h < 48 ? `${Math.round(h)} hour${Math.round(h) === 1 ? "" : "s"} ago` : `${Math.round(h / 24)} days ago`;
 const title = s => String(s || "").replace(/\s*\([^)]*\)/g, "").toLowerCase().replace(/(^|[\s/-])[a-z]/g, c => c.toUpperCase());
@@ -21,7 +22,7 @@ const NOTES = {
 
 let data = { shipments: [], ships: [], carriers: [], lines: [] };
 let byId = new Map(), shipByName = new Map(), colors = {}, markers = new Map();
-let only = new Set(), chosen = null, before = null, ready = false;
+let only = new Set(), chosen = null, before = null, ready = false, view = null, queue = false;
 
 /* ---------- Map ---------- */
 const map = L.map("map", { zoomControl: false, minZoom: 3, maxZoom: 14, zoomSnap: 0.5, worldCopyJump: false,
@@ -68,7 +69,9 @@ map.on("zoomend", sizeShips); sizeShips();
 /* ---------- Ships ---------- */
 function icon(s) {
   const color = colors[s.line], ring = s.basis === "seen" || s.basis === "projected" ? `<circle class="ring"/>` : "";
-  const body = s.moving ? `<path class="body" d="${HULL}" transform="rotate(${s.course})" fill="${color}"/>` : `<circle class="body" r="4.6" fill="${color}"/>`;
+  // Hollow: the ship is there, but our containers probably are not.
+  const paint = s.left ? `class="body hollow" style="stroke:${color}"` : `class="body" fill="${color}"`;
+  const body = s.moving ? `<path ${paint} d="${HULL}" transform="rotate(${s.course})"/>` : `<circle ${paint} r="4.6"/>`;
   return L.divIcon({ className: `ship${chosen && chosen.ship === s.name ? " on" : ""}`, iconSize: [22, 22], iconAnchor: [11 - s.dx, 11 - s.dy], html: `<svg viewBox="-9 -9 18 18" aria-hidden="true">${ring}${body}</svg>` });
 }
 
@@ -132,18 +135,18 @@ function pickShipment(id) {
 }
 function open(what, move = true) {
   if (!chosen && move) before = { center: map.getCenter(), zoom: map.getZoom() };
-  chosen = what;
+  chosen = what; view = null; queue = false; drawViews();
   drawShips(); drawPanel(); drawRoute(move);
   if (move) $("panel").querySelector("h2").focus({ preventScroll: true });
 }
 function close() {
-  chosen = null; routeLayer.clearLayers(); $("panel").hidden = true; drawShips();
+  chosen = null; view = null; queue = false; drawViews(); routeLayer.clearLayers(); $("panel").hidden = true; drawShips();
   if (before) map.flyTo(before.center, before.zoom, { duration: 0.5 });
   before = null;
 }
 map.on("dragstart", () => { before = null; });          // they have moved on: do not pull them back
-map.on("click", () => chosen && close());
-document.addEventListener("keydown", e => { if (e.key === "Escape" && chosen && $("results").hidden) { close(); $("q").focus(); } });
+map.on("click", () => chosen && !$("panel").querySelector("form") && close());   // never lose a half-filled form
+document.addEventListener("keydown", e => { if (e.key === "Escape" && (chosen || view) && $("results").hidden) { close(); $("q").focus(); } });
 
 function port(at, name) {
   L.circleMarker(at, { pane: "route", radius: 4, color: "#10252e", weight: 2, fillColor: "#fff", fillOpacity: 1 }).addTo(routeLayer);
@@ -190,14 +193,15 @@ function howKnown(s, t) {
   if (t.status === "planned") return ["Not left yet", `Planned to leave on ${day(t.start)}.`];
   if (t.status === "due") return ["ETA has passed", "The file records no arrival."];
   if (t.lat == null) return ["Not on the map", NOTES[t.notes.find(n => NOTES[n])] || ""];
-  return ["Estimated from dates only", `This ship has not been seen by AIS. ${range(t.spread_nm)}`];
+  if (t.confirmed) return [`Updated from the shipping line${t.updated ? " on " + day(t.updated) : ""}`, `Placed from the dates you entered. ${range(t.spread_nm)}`];
+  return ["Estimated from dates only", t.doubt ? "The containers have probably changed ship, so this could be far off." : `This ship has not been seen by AIS. ${range(t.spread_nm)}`];
 }
 
 function drawPanel() {
   const s = chosen.ship && shipByName.get(chosen.ship), t = chosen.trip != null && byId.get(String(chosen.trip));
   const [head, text] = howKnown(s, t), trips = s ? s.trips.map(id => byId.get(String(id))).sort((a, b) => b.start < a.start ? -1 : 1) : [];
   const away = s && s.basis !== "schedule" && !(t ? s.on_trip.includes(t.id) : s.on_trip.length);
-  const facts = t ? [["From", title(t.pol_name)], ["To", title(t.pod_name)], [t.start_actual ? "Left" : "Planned to leave", day(t.start)],
+  const facts = t ? [["From", title(t.pol_name)], [t.final && t.final !== t.pod_name ? "Next port" : "To", title(t.pod_name)], ["Going to", t.final && t.final !== t.pod_name && title(t.final)], [t.start_actual ? "Left" : "Planned to leave", day(t.start)],
     [t.confirmed ? "ETA, updated" : "ETA in file", day(t.eta)], ["At 15 knots", t.own_eta && day(t.own_eta)],
     ["Distance", t.length_nm && `${num(t.length_nm)} nautical miles${VIA[t.path] ? " " + VIA[t.path] : ""}`], ["Voyage", t.voyage], s ? [] : ["Carrier", t.carrier]]
     : [["Heading for", s.destination], ["Its own ETA", s.eta && day(s.eta)], ["MMSI", s.mmsi]];
@@ -209,12 +213,20 @@ function drawPanel() {
     <div class="how"><b>${esc(head)}</b>${esc(text)}</div>
     ${away ? `<div class="how warn"><b>Your containers have probably left this ship</b>It was seen on a different trip from the one in the file.</div>` : ""}
     <dl>${facts.filter(f => f[1]).map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join("")}</dl>
+    ${t && t.status === "at_sea" ? `<div class="act"><button class="btn ${t.confirmed ? "" : "main"}" id="edit">${t.confirmed ? "Change the update" : "Update from the shipping line"}</button>${t.confirmed ? `<button class="btn" id="undo">Undo update</button>` : ""}</div>` : ""}
     ${notes.length ? `<ul class="notes">${notes.map(n => `<li>${n}</li>`).join("")}</ul>` : ""}
     ${trips.length ? `<h3>${trips.length === 1 ? "Shipment" : `${trips.length} shipments`} on this ship in the file</h3><ul class="trips">${trips.map(x => `<li><button data-trip="${esc(x.id)}" aria-pressed="${!!t && x.id === t.id}">
       <span>${esc(title(x.pol_name))} to ${esc(title(x.pod_name))}<br><span class="sub">${x.start_actual ? "Left" : "Planned"} ${day(x.start)}</span></span><span class="n">${count(x.containers.length, "container")}</span></button></li>`).join("")}</ul>` : ""}
     ${t ? `<h3>${count(t.containers.length, "container")}</h3><div class="boxes">${t.containers.map(esc).join("<br>")}</div>` : ""}`;
   $("panel").hidden = false;
   $("panel").querySelector(".close").onclick = close;
+  if ($("edit")) $("edit").onclick = () => editForm(t);
+  if ($("undo")) $("undo").onclick = async () => {
+    $("undo").disabled = true;
+    const r = await send("api/update/remove", { containers: t.containers });
+    if (r.error) { $("undo").disabled = false; return fail(r.error); }
+    await load(); showBox(t.containers[0]);
+  };
   if ($("other")) $("other").onclick = () => { chosen.other = !chosen.other; drawPanel(); drawRoute(chosen.other); $("other").focus(); };
   $("panel").querySelectorAll("[data-trip]").forEach(b => b.onclick = () => {
     const same = t && String(t.id) === b.dataset.trip && s.basis !== "schedule";
@@ -223,6 +235,114 @@ function drawPanel() {
     $("panel").querySelector(`[data-trip="${b.dataset.trip}"]`).focus({ preventScroll: true });
   });
 }
+
+/* ---------- Updating a shipment ---------- */
+const CLOSE = `<button class="close" aria-label="Close"><svg viewBox="0 0 16 16"><path d="M3 3l10 10M13 3 3 13"/></svg></button>`;
+async function send(path, body) {
+  try {
+    const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    return await r.json();
+  } catch { return { error: "The app did not answer. Check that app.py is still running, then try again." }; }
+}
+function fail(text) {
+  let box = $("panel").querySelector(".error");
+  if (!box) {
+    box = document.createElement("p"); box.className = "error"; box.setAttribute("role", "alert");
+    ($("panel").querySelector("form > .act") || $("panel").querySelector(".act")).before(box);
+  }
+  box.textContent = text; box.scrollIntoView({ block: "nearest" });
+}
+function showBox(box) { const t = data.shipments.find(x => x.containers.includes(box)); t ? pickShipment(t.id) : close(); }
+const portText = (code, name) => `${code} ${title(name)}`;
+
+function editForm(t) {
+  const c = t.containers, track = t.track, left = t.confirmed && t.start_actual;
+  const eta = t.confirmed || !t.notes.some(n => n.startsWith("eta_")) ? t.eta.slice(0, 10) : "";
+  $("panel").innerHTML = `<div class="top"><h2 tabindex="-1">Update ${count(c.length, "container")}</h2>${CLOSE}</div>
+    <div class="sub">${esc(title(t.pol_name))} to ${esc(title(t.final || t.pod_name))}</div>
+    <div class="how"><b>1. Look it up</b>${track
+      ? `Copy ${esc(c[0])} and paste it on the ${esc(track.name)} site.${track.guess ? " The file does not name the line, but this one owns the container." : ""}
+         <div class="act"><a class="btn" id="look" href="${esc(track.url)}" target="_blank" rel="noopener">Copy number and open ${esc(track.name)}</a></div>`
+      : `Search for ${esc(c[0])} on the shipping line's own site. The file does not say which line it is.`}</div>
+    <form novalidate><div class="how"><b>2. Type what it says</b>
+      <label>Ship it is on now<input name="vessel" value="${esc(t.confirmed || !t.doubt ? t.vessel : "")}" autocomplete="off" spellcheck="false"></label>
+      <label>Next port<input name="next_port" list="ports" value="${esc(portText(t.pod, t.pod_name))}" autocomplete="off"></label>
+        <label>ETA there<input name="eta" type="date" value="${eta}"></label>
+      <label>Left port <small>if it changed ship</small><input name="from_port" list="ports" value="${esc(left ? portText(t.pol, t.pol_name) : "")}" autocomplete="off"></label>
+        <label>Left on<input name="departed" type="date" value="${left ? t.start.slice(0, 10) : ""}"></label></div>
+      ${c.length > 1 ? `<details><summary>Applies to all ${c.length} containers. Choose some instead</summary>${c.map(b => `<label class="pick"><input type="checkbox" name="box" value="${esc(b)}" checked>${esc(b)}</label>`).join("")}</details>` : ""}
+      <div class="act"><button class="btn main">Save update</button><button class="btn" type="button" id="cancel">Cancel</button></div></form>`;
+  const form = $("panel").querySelector("form");
+  if (track) $("look").onclick = () => {
+    navigator.clipboard.writeText(c[0]).then(() => { $("look").textContent = `Copied ${c[0]}`; }, () => { $("look").textContent = `Could not copy. The number is ${c[0]}`; });
+  };
+  $("panel").querySelector(".close").onclick = close;
+  $("cancel").onclick = () => queue ? showView("todo") : pickShipment(t.id);
+  $("panel").scrollTop = 0; $("panel").querySelector("h2").focus({ preventScroll: true });
+  form.onsubmit = async e => {
+    e.preventDefault();
+    const f = new FormData(form), button = form.querySelector(".main"), wasQueue = queue;
+    const body = { containers: c.length > 1 ? f.getAll("box") : c };
+    for (const k of ["vessel", "next_port", "eta", "from_port", "departed"]) body[k] = f.get(k);
+    button.disabled = true; button.textContent = "Saving";
+    const r = await send("api/update", body);
+    button.disabled = false; button.textContent = "Save update";
+    if (r.error) return fail(r.error);
+    await load(); showBox(r.containers[0]); queue = wasQueue;
+    const next = queue && todo()[0], done = document.createElement("div");
+    done.className = "how ok"; done.setAttribute("role", "status");
+    done.innerHTML = `<b>Update saved</b>${next ? `<button class="link">Next one to update</button>` : ""}`;
+    $("panel").querySelector(".how").before(done);
+    if (next) done.querySelector("button").onclick = () => editNext(next);
+  };
+}
+function editNext(t) { open({ ship: shipByName.has(t.vessel) ? t.vessel : null, trip: t.id }); queue = true; editForm(t); }
+
+/* ---------- What to update, and accuracy ---------- */
+const todo = () => data.shipments.filter(t => t.urgency > 0.2 * t.containers.length).sort((a, b) => b.urgency - a.urgency);
+const boxesIn = list => list.reduce((n, t) => n + t.containers.length, 0);
+function why(t) {
+  const r = [];
+  if (t.doubt === "seen") r.push("ship seen on another trip"); else if (t.doubt) r.push("probably changed ship"); else if (!t.vessel) r.push("no ship in the file");
+  if (t.notes.includes("eta_placeholder")) r.push("default ETA");
+  if (t.notes.includes("eta_impossible")) r.push("impossible ETA");
+  const s = r.join(", ");
+  return s.charAt(0).toUpperCase() + s.slice(1);
+}
+function drawViews() {
+  const f = data.accuracy && data.accuracy.file;
+  $("todoCount").textContent = data.accuracy ? num(todo().length) : "";
+  $("missNow").textContent = f && f.typical_km != null ? `about ${rough(f.typical_km)} km off` : "";
+  document.querySelectorAll("#views button").forEach(b => b.setAttribute("aria-pressed", b.dataset.view === view));
+}
+$("views").onclick = e => { const b = e.target.closest("button"); if (b && data.accuracy) view === b.dataset.view ? close() : showView(b.dataset.view); };
+function showView(name, focus = true) {
+  chosen = null; before = null; routeLayer.clearLayers(); drawShips();
+  view = name; queue = name === "todo"; drawViews();
+  const y = $("panel").scrollTop;
+  $("panel").innerHTML = `<div class="top"><h2 tabindex="-1">${name === "todo" ? "Needs an update" : "Accuracy"}</h2>${CLOSE}</div>${name === "todo" ? todoHtml() : accuracyHtml()}`;
+  $("panel").hidden = false; $("panel").scrollTop = focus ? 0 : y;
+  $("panel").querySelector(".close").onclick = close;
+  $("panel").querySelectorAll("[data-trip]").forEach(b => b.onclick = () => editNext(byId.get(b.dataset.trip)));
+  if (focus) $("panel").querySelector("h2").focus({ preventScroll: true });
+}
+function todoHtml() {
+  const list = todo(), top = list.slice(0, 20);
+  if (!list.length) return `<p>Every shipment at sea has a believable ship and ETA.</p>`;
+  return `<p class="sub">The ship or ETA in the file is probably wrong for these. Largest gains first: the top ${top.length} cover ${num(boxesIn(top))} of ${num(boxesIn(list))} containers.</p>
+    <ul class="trips">${list.slice(0, 60).map(t => `<li><button data-trip="${esc(t.id)}"><span>${esc(title(t.pol_name))} to ${esc(title(t.pod_name))}<br><span class="sub">${esc(t.vessel || (t.track ? t.track.name : "Line not known"))}<br>${esc(why(t))}</span></span><span class="n">${count(t.containers.length, "container")}</span></button></li>`).join("")}</ul>
+    ${list.length > 60 ? `<p class="sub">${num(list.length - 60)} more appear as you work through these.</p>` : ""}`;
+}
+function accuracyHtml() {
+  const a = data.accuracy, f = a.file, l = a.line, p = a.projected;
+  if (!f.ships && !l.ships) return `<p>Nothing to measure yet. This fills in as ships are seen by coastal AIS.</p>`;
+  return `${f.ships ? `<p class="big">${f.same_trip} of ${f.ships} ships</p><p>were still on the trip in your file when AIS saw them. Containers booked on the others have probably changed ship.</p>` : ""}
+    ${f.typical_km != null ? `<p class="big">${rough(f.typical_km)} km</p><p>Typical error of the date-only estimate, for ships still on that trip.</p>` : ""}
+    <p class="big">${l.typical_km != null ? `${rough(l.typical_km)} km` : "Not measured yet"}</p><p>${l.typical_km != null ? `Typical error after an update from the shipping line (${count(l.ships, "ship")}).` : "Error after an update from the shipping line. It appears once AIS sees a ship you have updated."}</p>
+    ${p.checks ? `<p class="big">${rough(p.typical_km)} km</p><p>Typical error when moving a ship on from its last sighting, after about ${p.typical_gap_h} hours (${count(p.checks, "check")}).</p>` : ""}
+    <h3>Each check</h3><table><thead><tr><th>Ship</th><th>Off by</th></tr></thead><tbody>${a.rows.map(r => `<tr><td>${esc(r.vessel)}<br><span class="sub">${day(r.seen_at)}, ${!r.same_trip ? "on another trip" : r.kind === "line" ? "updated shipment" : "on the trip in the file"}</span></td><td>${num(r.miss_km)} km</td></tr>`).join("")}</tbody></table>`;
+}
+fetch("api/ports").then(r => r.json()).then(list => { $("ports").innerHTML = list.map(([c, n]) => `<option value="${esc(portText(c, n))}">`).join(""); }).catch(() => {});
 
 /* ---------- Search ---------- */
 let hits = [], at = -1;
@@ -274,9 +394,11 @@ async function load() {
     shipByName = new Map(data.ships.map(s => [s.name, s]));
     colors = Object.fromEntries(data.carriers.map(c => [c.id, c.color]));
     for (const t of data.shipments) t.text = [t.vessel, t.voyage, t.carrier, t.pol, t.pol_name, t.pod, t.pod_name, ...t.containers].join(" ").toLowerCase();
-    if (chosen && ((chosen.ship && !shipByName.has(chosen.ship)) || (chosen.trip != null && !byId.has(String(chosen.trip))))) { before = null; close(); }
+    if (chosen && ((chosen.ship && !shipByName.has(chosen.ship)) || (chosen.trip != null && !byId.has(String(chosen.trip))))) { before = null; $("panel").querySelector("form") ? chosen = null : close(); }
     fan(); drawKey(); drawShips();
-    if (chosen) { drawPanel(); drawRoute(false); }
+    drawViews();
+    if (chosen && !$("panel").querySelector("form")) { drawPanel(); drawRoute(false); }
+    if (view) showView(view, false);
     const seen = data.ships.filter(s => s.basis !== "schedule").length;
     $("status").className = data.problems.length ? "bad" : "";
     $("status").textContent = `${count(data.ships.length, "ship")}. ${seen ? `${num(seen)} seen by AIS, the rest estimated from dates.` : "All estimated from dates: none seen by AIS yet."}`

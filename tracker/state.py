@@ -5,7 +5,7 @@ import csv
 from collections import Counter
 from datetime import datetime, time, timedelta, timezone
 
-from . import config, estimate, lines as shipping, live
+from . import accuracy, config, estimate, lines as shipping, live
 from .extract import clean_ship, find_containers
 from .ports import locate, port_name
 
@@ -48,22 +48,24 @@ def load_shipments() -> tuple[list[dict], list[str]]:
 
 
 def apply_updates(rows: list[dict]) -> tuple[list[dict], list[str]]:
-    """data/updates.csv: what the shipping line says now, one line per container.
+    """Move containers the shipping line has told us about onto their current leg.
 
-    container,vessel,from_port,departed,next_port,eta
-    Blank cells keep the file's value. A container that is updated is split out
-    of its group and shown on its own current leg.
+    Blank cells keep the file's value. Containers with the same news stay
+    together; updates for containers no longer in the file are left alone.
     """
-    problems, fresh = [], []
+    problems, wanted, fresh = [], {}, {}
     where = {box: row for row in rows for box in row["containers"]}
     for n, u in enumerate(read_csv(config.UPDATES), 2):
         boxes = find_containers(u.get("container"))
-        row = where.get(boxes[0]) if boxes else None
+        if boxes:
+            wanted[boxes[0]] = (n, u)
+        else:
+            problems.append(f"updates.csv line {n}: not a valid container number")
+    for box, (n, u) in wanted.items():
+        row = where.get(box)
         if row is None:
-            problems.append(f"updates.csv line {n}: container not found among current shipments")
             continue
-        new = dict(row, containers=[boxes[0]], id=f"{row['id']}-{boxes[0]}", confirmed=True)
-        bad = False
+        new, bad = dict(row, confirmed=True, updated=u.get("updated") or "", final=row["pod_name"], eta_default=False), False
         for field, target in (("departed", "atd"), ("eta", "eta")):
             if (u.get(field) or "").strip():
                 when = moment(u[field])
@@ -71,18 +73,23 @@ def apply_updates(rows: list[dict]) -> tuple[list[dict], list[str]]:
                 new[target] = when
         for field, code, label in (("from_port", "pol", "pol_name"), ("next_port", "pod", "pod_name")):
             value = (u.get(field) or "").strip().upper()
-            if value:
+            if value and value != row[code]:
                 bad = bad or locate(value) is None
-                new[code], new[label] = value, value
+                new[code], new[label] = value, port_name(value) or value
         if (u.get("vessel") or "").strip():
-            new["vessel"], new["voyage"] = clean_ship(u["vessel"]), ""
-        if bad or new["eta"] <= (new["atd"] or new["etd"]):
+            ship = clean_ship(u["vessel"])
+            if ship != row["vessel"]:
+                new["vessel"], new["voyage"] = ship, ""
+        if bad or not new["eta"] or new["eta"] <= (new["atd"] or new["etd"]):
             problems.append(f"updates.csv line {n}: a date or port code could not be used")
             continue
-        row["containers"].remove(boxes[0])
-        where[boxes[0]] = new
-        fresh.append(new)
-    return [r for r in rows if r["containers"]] + fresh, problems
+        row["containers"].remove(box)
+        key = (row["id"], new["vessel"], new["pol"], new["pod"], new["atd"], new["eta"])
+        if key in fresh:
+            fresh[key]["containers"].append(box)
+        else:
+            fresh[key] = {**new, "containers": [box], "id": f"{row['id']}-{box}"}
+    return [r for r in rows if r["containers"]] + list(fresh.values()), problems
 
 
 def shuttles() -> set[str]:
@@ -119,6 +126,27 @@ def top_lines(shipments, now: datetime) -> list[str]:
     return [key for key, _ in load.most_common(config.env_int("SHIPPING_LINES", 10))]
 
 
+def doubt(item) -> str | None:
+    """Why the container may not be on the ship in the file."""
+    if item["confirmed"] or item["status"] != "at_sea":
+        return None
+    if {"ship_elsewhere", "ship_other_trip"} & set(item["notes"]):
+        return "seen"
+    return "likely" if "shuttle" in item["notes"] else None
+
+
+def urgency(item) -> float:
+    """How much a look at the line's tracking page would improve the map."""
+    if item["confirmed"] or item["status"] != "at_sea":
+        return 0.0
+    weight = {"seen": 1.0, "likely": 0.8}.get(item["doubt"], 0.0)
+    if not item["vessel"]:
+        weight = 0.8
+    if {"eta_placeholder", "eta_impossible"} & set(item["notes"]):
+        weight += 0.4
+    return round((weight + 0.1) * len(item["containers"]), 2)
+
+
 def fleet(items, sightings, shown_lines, now: datetime, shared) -> list[dict]:
     """One entry per ship. A sighting always wins, even when the ship is on
     another trip: this is where the ship is, not where our containers are."""
@@ -137,7 +165,7 @@ def fleet(items, sightings, shown_lines, now: datetime, shared) -> list[dict]:
             if i["line_id"] in shown_lines:      # the rest was booked through agents
                 load[i["line_id"]] += len(i["containers"])
         ship = {"name": name, "line": load.most_common(1)[0][0], "trips": [i["id"] for i in mine], "main": main["id"],
-                "boxes": sum(len(i["containers"]) for i in mine)}
+                "boxes": sum(len(i["containers"]) for i in mine), "left": all(i["doubt"] for i in mine)}
         seen = sightings.get(name)
         if seen and now - seen["time"] < timedelta(days=10):
             p = estimate.project_ship(seen, seen["dest_xy"], seen["eta"], config.SHIP_ETA_ERR_H, now)
@@ -191,6 +219,7 @@ def build(now: datetime | None = None, db=None) -> dict:
         skip = shuttles()
         ids = {r["name"]: r for r in db.execute("SELECT * FROM ship")}
         out, lines, sightings = [], {}, {}
+        wider = accuracy.widen(db)
 
         def shared(route):
             """Send each lane once; shipments refer to it by number."""
@@ -206,11 +235,14 @@ def build(now: datetime | None = None, db=None) -> dict:
             seen = live.latest(db, ship["mmsi"]) if ship and ship["mmsi"] else None
             if seen:
                 sightings[s["vessel"]] = seen
-            e = estimate.shipment(s, seen, s["vessel"] in skip and not s["confirmed"], now)
+            e = estimate.shipment(s, seen, s["vessel"] in skip and not s["confirmed"], now, wider)
             item = {k: s[k] for k in ("id", "containers", "vessel", "voyage", "carrier", "pol", "pol_name", "pod",
                                       "pod_name", "confirmed")}
             item.update(line_id=shipping.line_of(s["carrier"]), status=e["status"], basis=e["basis"], notes=e["notes"], start=(s["atd"] or s["etd"]).isoformat(),
-                        start_actual=bool(s["atd"]), eta=s["eta"].isoformat())
+                        start_actual=bool(s["atd"]), eta=s["eta"].isoformat(), updated=s.get("updated"), final=s.get("final"))
+            item["track"] = shipping.tracking(item["line_id"], item["containers"])
+            item["doubt"] = doubt(item)
+            item["urgency"] = urgency(item)
             if e["lat"] is not None:
                 item.update(lat=round(e["lat"], 4), lon=round(e["lon"], 4), spread_nm=round(e["spread_nm"]),
                             knots=round(e["knots"], 1) if e["knots"] is not None else None, path=e["path"],
@@ -239,7 +271,7 @@ def build(now: datetime | None = None, db=None) -> dict:
                 "lines": [p for _, p in lines.values()], "problems": problems, "watched": watched,
                 "unmatched": [{"vessel": n, "detail": ids[n]["detail"]} for n in watched
                               if n in ids and ids[n]["state"] != "ok"],
-                "lookups": live.lookups_used(db, now)[0]}
+                "lookups": live.lookups_used(db, now)[0], "accuracy": accuracy.report(db)}
     finally:
         if own:
             db.close()

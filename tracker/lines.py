@@ -22,6 +22,41 @@ KNOWN = [
     ("pil", "PIL", "#b3412f", r"^PIL\b"),
     ("rcl", "RCL", "#4a6b6f", r"^RCL\b"),
 ]
+# The lines' own tracking pages. Where the exact page is not known, their site.
+TRACKING = {
+    "msc": "https://www.msc.com/en/track-a-shipment",
+    "one": "https://ecomm.one-line.com/one-ecom/manage-shipment/cargo-tracking",
+    "maersk": "https://www.maersk.com/tracking/",
+    "cma": "https://www.cma-cgm.com/ebusiness/tracking",
+    "anl": "https://www.anl.com.au/",
+    "wanhai": "https://www.wanhai.com/",
+    "hmm": "https://www.hmm21.com/e-service/general/trackNTrace/TrackNTrace.do",
+    "hapag": "https://www.hapag-lloyd.com/en/online-business/track/track-by-container-solution.html",
+    "cosco": "https://elines.coscoshipping.com/ebusiness/cargotracking",
+    "oocl": "https://www.oocl.com/",
+    "ial": "https://www.interasia.cc/",
+    "evergreen": "https://www.evergreen-marine.com/",
+    "zim": "https://www.zim.com/tools/track-a-shipment",
+}
+# Owner codes painted on the box. Leased boxes have other codes and stay unknown.
+OWNERS = {
+    "msc": "MSCU MEDU MSDU MSMU MSNU MSBU", "one": "ONEU NYKU MOAU KKFU KKTU", "maersk": "MAEU MSKU MRKU MRSU MNBU MSWU SUDU HASU",
+    "cma": "CMAU ECMU APHU APZU", "anl": "ANNU", "wanhai": "WHLU WHSU", "hmm": "HDMU HMMU KOCU",
+    "hapag": "HLCU HLBU HLXU HAMU HAPU UACU UETU", "cosco": "COSU CSNU CBHU CCLU CSLU", "oocl": "OOLU OOCU", "ial": "IAAU",
+    "evergreen": "EGHU EGSU EISU EITU EMCU EGLU", "zim": "ZIMU ZCSU", "kmtc": "KMTU",
+}
+_OWNER = {code: key for key, codes in OWNERS.items() for code in codes.split()}
+
+
+def tracking(line_id: str | None, containers) -> dict | None:
+    """Whose tracking page to ask: the booked line, else the box's owner."""
+    guess = None if line_id else next((_OWNER[c[:4]] for c in containers if c[:4] in _OWNER), None)
+    key = line_id or guess
+    if key not in TRACKING:
+        return None
+    return {"name": INFO[key]["name"], "url": TRACKING[key], "guess": bool(guess)}
+
+
 _RULES = [(key, re.compile(rule)) for key, _, _, rule in KNOWN]
 INFO = {key: {"id": key, "name": name, "color": color} for key, name, color, _ in KNOWN}
 

@@ -2,14 +2,17 @@
 import io
 import json
 import sys
+import tempfile
+import threading
 import unittest
 import urllib.error
+import urllib.request
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from tracker import config, estimate, extract, lines, live, ports, routes, state  # noqa: E402
+from tracker import accuracy, config, estimate, extract, lines, live, ports, routes, server, state, updates  # noqa: E402
 
 UTC = timezone.utc
 NOW = datetime(2026, 12, 29, 12, tzinfo=UTC)
@@ -212,7 +215,7 @@ class Live(unittest.TestCase):
 
 class Fleet(unittest.TestCase):
     def item(self, **kw):
-        base = dict(id="1", vessel="A", status="at_sea", line_id="msc", containers=["x"], start="2026-12-20", basis="schedule",
+        base = dict(id="1", vessel="A", status="at_sea", line_id="msc", containers=["x"], start="2026-12-20", basis="schedule", doubt=None,
                     lat=10.0, lon=60.0, moving=True, course=90, spread_nm=500)
         return {**base, **kw}
 
@@ -244,6 +247,83 @@ class Updates(unittest.TestCase):
         self.assertEqual([r["vessel"] for r in rows], ["OLD", "NEW SHIP"])
         self.assertEqual((rows[1]["pol"], rows[1]["eta"].day, rows[0]["containers"]), ("LKCMB", 20, ["MSKU7799553"]))
         self.assertEqual(len(problems), 1)
+
+
+class Form(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        root = Path(folder.name)
+        for name, path in (("DATA", root), ("UPDATES", root / "updates.csv"), ("SHIPMENTS", root / "s.csv"), ("VESSEL_INFO", root / "v.csv")):
+            patch = mock.patch.object(config, name, path)
+            patch.start()
+            self.addCleanup(patch.stop)
+        config.SHIPMENTS.write_text(",".join(extract.FIELDS) + "\n1,CSQU3054383 MSKU7799553,OLD SHIP,1,MSC,INNSA,Nhava Sheva,"
+                                    "NLRTM,Rotterdam,2026-12-20,2027-01-20,,\n", encoding="utf-8")
+        self.good = dict(containers=["CSQU3054383", "MSKU7799553"], vessel="new ship", next_port="NLRTM Rotterdam", eta="2027-01-24",
+                         from_port="Colombo", departed="2026-12-27")
+
+    def save(self, **kw):
+        return updates.save({**self.good, **kw}, state.load_shipments()[0], date(2026, 12, 29))
+
+    def test_save_replace_and_undo(self):
+        self.save()
+        rows, problems = state.load_shipments()
+        self.assertEqual((len(rows), problems), (1, []))
+        r = rows[0]
+        self.assertEqual((r["vessel"], r["pol"], r["confirmed"], len(r["containers"])), ("NEW SHIP", "LKCMB", True, 2))
+        self.save(vessel="THIRD", containers=["CSQU3054383"])
+        self.assertEqual(sorted(r["vessel"] for r in state.load_shipments()[0]), ["NEW SHIP", "THIRD"])
+        updates.remove({"containers": self.good["containers"]})
+        self.assertEqual([r["vessel"] for r in state.load_shipments()[0]], ["OLD SHIP"])
+
+    def test_mistakes_are_explained(self):
+        for change, words in ((dict(vessel=""), "name of the ship"), (dict(next_port="Atlantis"), "Atlantis"), (dict(eta=""), "ETA"),
+                              (dict(eta="2026-12-01"), "after the ship left"), (dict(eta="2026-12-29"), "No ship could"),
+                              (dict(departed=""), "both"), (dict(eta="2028-01-24"), "year"), (dict(containers=[]), "at least one"),
+                              (dict(containers=["TCLU4265447"]), "not among|at least one")):
+            with self.assertRaisesRegex(updates.Rejected, words):
+                self.save(**change)
+        self.assertFalse(config.UPDATES.exists())
+
+    def test_typed_ports(self):
+        self.assertEqual([ports.find_port(t) for t in ("LKCMB", "lkcmb Colombo", "Colombo", "nowhere", "")],
+                         ["LKCMB", "LKCMB", "LKCMB", None, None])
+
+
+class Accuracy(unittest.TestCase):
+    def test_each_sighting_is_checked_once(self):
+        db = live.connect(":memory:")
+        self.addCleanup(db.close)
+        db.execute("INSERT INTO ship VALUES('TEST SHIP',1,0,'ok','',NULL)")
+        db.execute("INSERT INTO sighting VALUES(1,?,16,63,15,250,0,NULL,NULL,NULL)", ((NOW - timedelta(days=1)).isoformat(),))
+        trip = ship(pol="INNSA", pod="NLRTM", containers=["x"], confirmed=False)
+        self.assertEqual([accuracy.record(db, [trip]), accuracy.record(db, [trip])], [1, 0])
+        found = accuracy.report(db)
+        self.assertEqual((found["file"]["ships"], found["file"]["same_trip"], found["widen"]), (1, 1, config.RANGE_FACTOR))
+
+
+class Server(unittest.TestCase):
+    def post(self, **headers):
+        request = urllib.request.Request(f"http://127.0.0.1:{self.port}/api/update", b"{}", headers=headers)
+        try:
+            with urllib.request.urlopen(request, timeout=5) as reply:
+                return reply.status
+        except urllib.error.HTTPError as err:
+            err.close()
+            return err.code
+
+    def test_other_sites_cannot_write(self):
+        web = server.ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+        self.port = web.server_port
+        threading.Thread(target=web.serve_forever, daemon=True).start()
+        self.addCleanup(web.server_close)
+        self.addCleanup(web.shutdown)
+        own, kind = f"http://127.0.0.1:{self.port}", "application/json"
+        self.assertEqual(self.post(Origin="https://evil.example", **{"Content-Type": kind}), 403)
+        self.assertEqual(self.post(**{"Content-Type": kind}), 403)
+        self.assertEqual(self.post(Origin=own, **{"Content-Type": "text/plain"}), 403)
+        self.assertEqual(self.post(Origin=own, **{"Content-Type": kind}), 400)      # let in, but the form is empty
 
 
 if __name__ == "__main__":

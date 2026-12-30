@@ -31,7 +31,7 @@ def main():
         from .server import serve
         serve(args.port, args.open)
     elif args.command == "poll":
-        from . import live, state
+        from . import accuracy, live, state
         db = live.connect()
         api = live.client(db)
         if api is None:
@@ -42,6 +42,7 @@ def main():
         now = live.datetime.now(live.UTC)
         try:
             live.poll(state.watchlist(shipments, now, state.finished_ships(shipments, db, now)), db, api)
+            accuracy.record(db, shipments)
         except live.ApiProblem as err:
             raise SystemExit(f"Stopped: {err}")
     else:

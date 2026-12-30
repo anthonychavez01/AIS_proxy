@@ -94,7 +94,7 @@ def project_ship(sighting: dict, dest, dest_eta, eta_err_h: float, now) -> dict:
     return out
 
 
-def shipment(s: dict, sighting: dict | None, shuttle: bool, now: datetime) -> dict:
+def shipment(s: dict, sighting: dict | None, shuttle: bool, now: datetime, widen: float = 1.0) -> dict:
     """Estimate one shipment group. `s` holds datetimes and port coordinates."""
     start, eta = s["atd"] or s["etd"], s["eta"]
     out = {"status": "at_sea", "basis": "schedule", "notes": [], "lat": None, "lon": None}
@@ -117,6 +117,7 @@ def shipment(s: dict, sighting: dict | None, shuttle: bool, now: datetime) -> di
         return out
     pace = c.PACE_ERR_TRANSSHIP if shuttle or not s["vessel"] else c.PACE_ERR
     start_err = c.DEPARTED_ERR_H if s["atd"] else c.DEPARTURE_ERR_H
+    eta_err = c.LINE_ETA_ERR_H if s.get("confirmed") else c.ETA_ERR_H
     trip_h = max(hours(eta - start), 1.0)
     shortest = min(choices.values(), key=lambda r: r.length)
     placeholder = not s.get("confirmed") and (s.get("eta_default") or exactly_one_month(start, eta))
@@ -134,9 +135,9 @@ def shipment(s: dict, sighting: dict | None, shuttle: bool, now: datetime) -> di
     else:
         eta_ok = True
         name, route, other_name, other = pick_route(choices, trip_h)
-        run = lambda r: along_schedule(r, start, eta, now, start_err, c.ETA_ERR_H, pace)
+        run = lambda r: along_schedule(r, start, eta, now, start_err, eta_err, pace)
     done, spread, knots = run(route)
-    spread = min(spread, route.length / 2)
+    spread = min(spread * (1.0 if s.get("confirmed") else widen), route.length / 2)
     lat, lon = route.at(done)
     out.update(lat=lat, lon=lon, path=name, length_nm=round(route.length), done_nm=done, spread_nm=spread,
                knots=knots, route=route)
@@ -173,7 +174,7 @@ def shipment(s: dict, sighting: dict | None, shuttle: bool, now: datetime) -> di
         if near.nearest(sighting["dest_xy"])[1] < near.nearest(here)[1] + 50:
             out["notes"].append("ship_other_trip")
             return out
-    dest, dest_eta, err = s["pod_xy"], eta if eta_ok else None, c.ETA_ERR_H
+    dest, dest_eta, err = s["pod_xy"], eta if eta_ok else None, eta_err
     if sighting.get("dest_xy") and sighting.get("eta") and sighting["eta"] > sighting["time"]:
         dest, dest_eta, err = sighting["dest_xy"], sighting["eta"], c.SHIP_ETA_ERR_H
     ship = project_ship(sighting, dest, dest_eta, err, now)
