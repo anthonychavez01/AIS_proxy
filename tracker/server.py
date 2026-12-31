@@ -9,7 +9,7 @@ import time
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import accuracy, config, live, ports, state, updates
+from . import accuracy, config, departures, live, ports, state, updates
 
 _cache = {"at": 0.0, "body": b""}
 _lock = threading.Lock()
@@ -51,7 +51,9 @@ class Handler(BaseHTTPRequestHandler):
         if host.split(":")[0] not in ("localhost", "127.0.0.1") or self.headers.get("Origin") != f"http://{host}" \
                 or (self.headers.get("Content-Type") or "").split(";")[0] != "application/json":
             return self.reply(403, b"Forbidden", "text/plain")
-        action = {"/api/update": True, "/api/update/remove": False}.get(self.path)
+        current = lambda: state.load_shipments()[0]
+        action = {"/api/update": lambda f: updates.save(f, current()), "/api/update/remove": updates.remove,
+                  "/api/departures": lambda f: departures.save(f, current()), "/api/departures/remove": departures.remove}.get(self.path)
         if action is None:
             return self.reply(404, b"Not found", "text/plain")
         try:
@@ -61,7 +63,7 @@ class Handler(BaseHTTPRequestHandler):
             form = json.loads(self.rfile.read(size))
             if not isinstance(form, dict):
                 raise ValueError
-            boxes = updates.save(form, state.load_shipments()[0]) if action else updates.remove(form)
+            boxes = action(form)
         except updates.Rejected as err:
             return self.reply(400, json.dumps({"error": str(err)}).encode(), "application/json")
         except (ValueError, UnicodeDecodeError):

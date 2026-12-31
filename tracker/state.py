@@ -5,7 +5,7 @@ import csv
 from collections import Counter
 from datetime import datetime, time, timedelta, timezone
 
-from . import accuracy, config, estimate, lines as shipping, live
+from . import accuracy, config, departures, estimate, lines as shipping, live, predict
 from .extract import clean_ship, find_containers
 from .ports import locate, port_name
 
@@ -44,7 +44,25 @@ def load_shipments() -> tuple[list[dict], list[str]]:
         rows.append({**r, "containers": r["containers"].split(), "etd": moment(r["etd"]), "eta": moment(r["eta"]),
                      "atd": moment(r["atd"]), "confirmed": False})
     mark_default_etas(rows)
-    return apply_updates(rows)
+    rows, problems = apply_updates(departures.apply(rows, moment))
+    add_history(rows)
+    return rows, problems
+
+
+def add_history(rows: list[dict]) -> None:
+    """Where the ETA cannot be used, say how long such trips have taken."""
+    model = predict.load()
+    for s in rows:
+        start = s["atd"] or s["etd"]
+        s["ends"] = s["eta"]
+        if model is None or not start or not s["eta"] or s["confirmed"]:
+            continue
+        a, b = locate(s["pol"]), locate(s["pod"])
+        choices = estimate.routes.options(a, b) if a and b else {}
+        if choices and estimate.eta_problem(s, choices):
+            s["model"] = model.days(s["pol"], s["pod"], s["carrier"], bool(s["vessel"]))
+            if s["model"]:
+                s["ends"] = start + timedelta(days=s["model"]["high"])
 
 
 def apply_updates(rows: list[dict]) -> tuple[list[dict], list[str]]:
@@ -65,7 +83,7 @@ def apply_updates(rows: list[dict]) -> tuple[list[dict], list[str]]:
         row = where.get(box)
         if row is None:
             continue
-        new, bad = dict(row, confirmed=True, updated=u.get("updated") or "", final=row["pod_name"], eta_default=False), False
+        new, bad = dict(row, confirmed=True, waiting=False, updated=u.get("updated") or "", final=row["pod_name"], eta_default=False), False
         for field, target in (("departed", "atd"), ("eta", "eta")):
             if (u.get(field) or "").strip():
                 when = moment(u[field])
@@ -121,7 +139,7 @@ def top_lines(shipments, now: datetime) -> list[str]:
     for s in shipments:
         start = s["atd"] or s["etd"]
         key = shipping.line_of(s["carrier"])
-        if key and s["vessel"] and s["eta"] and start and start <= now <= s["eta"] + timedelta(days=1):
+        if key and s["vessel"] and s["eta"] and start and start <= now <= s["ends"] + timedelta(days=1) and not s.get("waiting"):
             load[key] += len(s["containers"])
     return [key for key, _ in load.most_common(config.env_int("SHIPPING_LINES", 10))]
 
@@ -197,9 +215,9 @@ def watchlist(shipments, now: datetime, finished=frozenset()) -> list[str]:
     skip, load, wanted = shuttles(), Counter(), set(top_lines(shipments, now))
     for s in shipments:
         start = s["atd"] or s["etd"]
-        if shipping.line_of(s["carrier"]) not in wanted or s["vessel"] in finished or (s["eta"] - start).days > config.MAX_TRIP_DAYS:
+        if shipping.line_of(s["carrier"]) not in wanted or s["vessel"] in finished or s.get("waiting") or (s["eta"] - start).days > config.MAX_TRIP_DAYS:
             continue
-        if s["vessel"] and (s["confirmed"] or s["vessel"] not in skip) and start <= now <= s["eta"] + timedelta(days=1):
+        if s["vessel"] and (s["confirmed"] or s["vessel"] not in skip) and start <= now <= s["ends"] + timedelta(days=1):
             load[s["vessel"]] += len(s["containers"]) * (10 if s["confirmed"] else 1)
     return [name for name, _ in load.most_common(config.env_int("PILOT_SHIPS", 15))]
 
@@ -228,7 +246,7 @@ def build(now: datetime | None = None, db=None) -> dict:
             return lines[id(route)][0]
 
         for s in shipments:
-            if not s["eta"] or not (s["atd"] or s["etd"]) or s["eta"] < now - timedelta(days=8):
+            if not s["eta"] or not (s["atd"] or s["etd"]) or s["ends"] < now - timedelta(days=8):
                 continue
             s["pol_xy"], s["pod_xy"] = locate(s["pol"]), locate(s["pod"])
             ship = ids.get(s["vessel"])
@@ -240,6 +258,10 @@ def build(now: datetime | None = None, db=None) -> dict:
                                       "pod_name", "confirmed")}
             item.update(line_id=shipping.line_of(s["carrier"]), status=e["status"], basis=e["basis"], notes=e["notes"], start=(s["atd"] or s["etd"]).isoformat(),
                         start_actual=bool(s["atd"]), eta=s["eta"].isoformat(), updated=s.get("updated"), final=s.get("final"))
+            item.update(mbl=(s.get("mbl") or "").split(), checked=s.get("checked"), left_checked=bool(s.get("left_checked")),
+                        check=departures.due(s, now), planned=s["etd"].isoformat() if s["etd"] else None)
+            if e.get("learned"):
+                item["learned"] = {k: round(v) for k, v in e["learned"].items()}
             item["track"] = shipping.tracking(item["line_id"], item["containers"])
             item["doubt"] = doubt(item)
             item["urgency"] = urgency(item)
@@ -256,7 +278,10 @@ def build(now: datetime | None = None, db=None) -> dict:
                             moving=along < e["route"].length - 1)
                 active, done = e.get("ship_route") or e["route"], e.get("ship_done_nm", e["done_nm"])
                 if e["status"] == "at_sea" and done is not None:
-                    item["band"] = line(active.between(done - e["spread_nm"], done + e["spread_nm"]), 60)
+                    low, high = e.get("reach") or (done - e["spread_nm"], done + e["spread_nm"])
+                    item["band"] = line(active.between(low, high), 60)
+                    if e.get("reach"):
+                        item["reach"] = [round(low), round(high)]
                 if e.get("other"):
                     o = e["other"]
                     item["other"] = {"path": o["path"], "at": [round(x, 4) for x in o["at"]],
@@ -271,7 +296,8 @@ def build(now: datetime | None = None, db=None) -> dict:
                 "lines": [p for _, p in lines.values()], "problems": problems, "watched": watched,
                 "unmatched": [{"vessel": n, "detail": ids[n]["detail"]} for n in watched
                               if n in ids and ids[n]["state"] != "ok"],
-                "lookups": live.lookups_used(db, now)[0], "accuracy": accuracy.report(db)}
+                "lookups": live.lookups_used(db, now)[0], "accuracy": accuracy.report(db),
+                "model": getattr(predict.load(), "info", None)}
     finally:
         if own:
             db.close()

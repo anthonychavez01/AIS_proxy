@@ -4,21 +4,25 @@ A map of where your containers probably are, built from free data.
 
 It does **not** track ships in mid-ocean. It takes the last coastal sighting of
 a ship and moves it along the shipping lane, or, with no sighting, works from
-the dates in your job file. The map always shows which of the two it used and
-how far off it could be.
+the dates in your job file and how long your past exports took. The map always
+shows which it used and how far off it could be.
+
+It covers **exports from India only**. Set `EXPORTS_ONLY=0` in `.env` and read
+the workbook again to include everything.
 
 ## Start
 
 1. Install Python 3.9 or newer.
-2. Read your job workbook. In a terminal, in this folder:
+2. Put your job workbook in the `data` folder. In a terminal, in this folder:
 
    ```
    python -m venv .venv
    .venv\Scripts\python -m pip install -r requirements.txt
-   .venv\Scripts\python -m tracker extract "C:\path\to\your-file.xlsx"
+   .venv\Scripts\python -m tracker extract
    ```
 
-   Do this again whenever you export a new file.
+   It reads the newest `.xlsx` in `data`. Do this again whenever you export a
+   new file. Dates that changed since last time are kept in `data/history.csv`.
 3. Start the web app:
 
    ```
@@ -35,6 +39,32 @@ way, round dots are stopped or due in port. **A dark ring means the ship was
 really seen by coastal AIS; no ring means an estimate from dates.** A hollow marker
 means your containers have probably moved to another ship. Click a ship
 for its route and containers. Search finds every container, shown or not.
+
+## Confirm that containers have left India
+
+The job file rarely records real departures. Open **Confirm departure**: it
+copies one container number from each of the 10 largest unchecked shipments and
+opens India's Logistics Data Bank (https://www.ldb.co.in, free, no account for
+an ordinary search). Type in the date each one left, or tick **Not left**.
+Shipments still in India come off the map and return to the list after two days.
+Answers are kept in `data/departures.csv`.
+
+LDB searches by container number, not by master BL. Its tracking at sea needs a
+code sent to a mobile phone and is limited to 5 containers a month per number.
+
+## Trip times learned from your exports
+
+When the ETA in the file is a default or impossible, the app uses how long past
+trips took. LightGBM learns this from the workbook; the result is
+`data/model.json`. Train again every month or two:
+
+```
+python -m pip install -r requirements-train.txt
+python -m tracker train
+```
+
+Running the map does not need LightGBM. Without `data/model.json` it falls back
+to 15 knots. **Accuracy** shows the error on trips the model had not seen.
 
 ## Turn on ship sightings
 
@@ -78,16 +108,18 @@ map widen or narrow to match once five ships have been checked.
   left to the ETA, then forward along the lane. Uses the ship's own destination
   and ETA if its crew entered them.
 - **Dates only**: the same sum over the whole trip.
+- **Past trips**: distance run = route length × days gone ÷ usual trip length.
+  The pale band runs from the slow end to the fast end of an 80% range.
 
 ETAs that look like defaults (exactly one month after departure, or a month-end
-shared by many jobs) or that no ship could meet are ignored, and 15 knots is
-used. When the dates fit both Suez and the Cape, both are shown.
+shared by many jobs) or that no ship could meet are ignored, and past trips are
+used instead. When the dates fit both Suez and the Cape, both are shown.
 
 The starting assumptions are at the top of `tracker/config.py`.
 
 ## Privacy
 
-`extract` keeps containers, ship, voyage, carrier, ports and dates. Customers,
+`extract` keeps containers, master BL, ship, voyage, carrier, ports and dates. Customers,
 addresses and money are never copied out of the workbook. Only ship names and
 ship numbers are sent to VesselAPI. `.gitignore` keeps `data/`, spreadsheets and
 `.env` out of git.

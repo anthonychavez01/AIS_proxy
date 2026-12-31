@@ -12,11 +12,14 @@ VESSEL_INFO = DATA / "vessels.csv"
 UPDATES = DATA / "updates.csv"
 WATCHLIST = DATA / "watchlist.csv"
 OVERRIDES = DATA / "vessel_ids.csv"
+DEPARTURES = DATA / "departures.csv"
+HISTORY = DATA / "history.csv"
+MODEL = DATA / "model.json"
 DB = DATA / "tracker.db"
 PORT_FIXES = Path(__file__).resolve().parent / "port_fixes.csv"
 
 # --- Assumptions. Change them here once `accuracy` gives real figures. ---
-DEFAULT_KNOTS = 15.0          # used when there is no usable ETA
+DEFAULT_KNOTS = 15.0          # used when there is no usable ETA and no trained model
 MIN_KNOTS, MAX_KNOTS = 5.0, 23.0   # limits on a ship's implied speed
 DEPARTURE_ERR_H = 24.0        # planned ETD, no actual departure recorded
 DEPARTED_ERR_H = 12.0         # actual departure date known, hour unknown

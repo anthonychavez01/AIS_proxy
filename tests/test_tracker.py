@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from tracker import accuracy, config, estimate, extract, lines, live, ports, routes, server, state, updates  # noqa: E402
+from tracker import accuracy, config, departures, estimate, extract, lines, live, ports, predict, routes, server, state, updates  # noqa: E402
 
 UTC = timezone.utc
 NOW = datetime(2026, 12, 29, 12, tzinfo=UTC)
@@ -289,6 +289,85 @@ class Form(unittest.TestCase):
     def test_typed_ports(self):
         self.assertEqual([ports.find_port(t) for t in ("LKCMB", "lkcmb Colombo", "Colombo", "nowhere", "")],
                          ["LKCMB", "LKCMB", "LKCMB", None, None])
+
+
+    def answer(self, *rows):
+        return departures.save({"rows": list(rows)}, state.load_shipments()[0], date(2026, 12, 29))
+
+    def test_departure_checks(self):
+        both = self.good["containers"]
+        with mock.patch.object(config, "DEPARTURES", config.DATA / "departures.csv"), mock.patch.object(config, "MODEL", config.DATA / "none.json"):
+            self.assertTrue(departures.due(state.load_shipments()[0][0], NOW))
+            self.answer({"containers": both, "left_on": "2026-12-24"}, {"containers": both[:1], "waiting": False})
+            row = state.load_shipments()[0][0]
+            self.assertEqual((row["atd"].day, row["left_checked"], departures.due(row, NOW)), (24, True, False))
+            self.answer({"containers": both[:1], "waiting": True})
+            rows = {r["containers"][0]: r for r in state.load_shipments()[0]}
+            self.assertEqual(len({r["id"] for r in rows.values()}), 2)
+            held = rows[both[0]]
+            self.assertFalse(departures.due(held, NOW))
+            self.assertTrue(departures.due(held, NOW + timedelta(days=2)))
+            held.update(pol_xy=NSA, pod_xy=RTM)
+            self.assertEqual(estimate.shipment(held, None, False, NOW)["status"], "waiting")
+            for bad, words in (({"containers": both, "left_on": "2027-01-05"}, "future"), ({"containers": both, "left_on": "2026-01-05"}, "60 days"),
+                               ({"containers": both}, "at least one"), ({"containers": both, "left_on": "2026-12-24", "waiting": True}, "not both"),
+                               ({"containers": ["TCLU4265447"], "waiting": True}, "not among|at least one")):
+                with self.assertRaisesRegex(updates.Rejected, words):
+                    self.answer(bad)
+            departures.remove({"containers": both})
+            self.assertIsNone(state.load_shipments()[0][0]["atd"])
+
+    def test_old_dates_are_kept(self):
+        with mock.patch.object(config, "HISTORY", config.DATA / "history.csv"):
+            new = dict(ship="OLD SHIP", pol="INNSA", pod="NLRTM", etd=date(2026, 12, 20), eta=date(2027, 1, 25), atd=None)
+            extract.log_changes({"CSQU3054383": {"row": new}}, date(2026, 12, 30))
+            self.assertEqual(config.HISTORY.read_text().split("\n")[1].strip(), "2026-12-30,CSQU3054383,eta,2027-01-20,2027-01-25")
+
+
+class Learned(unittest.TestCase):
+    def model(self, value=0.0):
+        """Two known routes and one-leaf trees that add `value`."""
+        trips = []
+        for pod, days in (("AEJEA", 6), ("NLRTM", 30)):
+            spot = predict.lane("INNSA", pod)
+            for _ in range(20):
+                trips.append({"lane": spot, "r": predict.math.log(days / spot[0]), "keys": predict.keys("INNSA", pod, "msc")})
+        h = predict.History.learn(trips)
+        info = dict(trained="2026-12-29", past=40, past_real=0, test={}, slack=0.0, codes=dict(line={}, pol={}, pod={}, country={}),
+                    history=[h.xs, h.ys, h.pair, h.route, h.by_line],
+                    trees=dict(mid=[[[value]]], low=[[[-0.2]]], high=[[[0, 1e9, 1, 2], [0.2], [9.0]]]))
+        return predict.Model(json.loads(json.dumps(info)))
+
+    def test_known_route(self):
+        d = self.model().days("INNSA", "NLRTM", "MSC")
+        self.assertAlmostEqual(d["mid"], 30, delta=0.5)
+        self.assertEqual(d["trips"], 20)
+        self.assertTrue(d["low"] < d["mid"] < d["high"] < 40)
+        self.assertIsNone(self.model().days("INHYD", "NLRTM", "MSC"))      # inland: no sea route
+
+    def test_never_faster_than_a_ship(self):
+        d = self.model(-9.0).days("INNSA", "NLRTM", "MSC")
+        self.assertGreaterEqual(d["mid"] * 24 * config.MAX_KNOTS, predict.lane("INNSA", "NLRTM")[0] - 1)
+        self.assertLessEqual(d["low"], d["mid"])
+
+    def test_used_only_when_the_eta_is_not(self):
+        trip = dict(mid=30.0, low=24.0, high=38.0, trips=20)
+        fine = estimate.shipment(ship(model=trip), None, False, NOW)
+        self.assertNotIn("learned", fine)
+        e = estimate.shipment(ship(model=trip, eta_default=True, atd=NOW - timedelta(days=15)), None, False, NOW)
+        self.assertAlmostEqual(e["done_nm"] / e["route"].length, 0.5, places=2)
+        self.assertTrue(e["reach"][0] < e["done_nm"] < e["reach"][1])
+        quick = estimate.shipment(ship(model=dict(mid=20.0, low=5.0, high=45.0, trips=1), eta_default=True, atd=NOW - timedelta(days=5)), None, False, NOW)
+        self.assertLess(quick["reach"][1], 5 * 24 * config.MAX_KNOTS + 1000)
+        gone = estimate.shipment(ship(model=trip, eta_default=True, etd=NOW - timedelta(days=39)), None, False, NOW)
+        self.assertEqual(gone["status"], "due")
+        still = estimate.shipment(ship(model=trip, eta_default=True, etd=NOW - timedelta(days=30), eta=NOW - timedelta(days=5)), None, False, NOW)
+        self.assertEqual(still["status"], "at_sea")      # a default ETA that has passed proves nothing
+
+    def test_exports_only(self):
+        self.assertTrue(extract.is_export("INMUN", "AEJEA"))
+        self.assertFalse(extract.is_export("CNSHA", "INNSA") or extract.is_export("INMUN", "INNSA"))
+        self.assertEqual([extract.clean_bl(v) for v in ("MEDU-X123456", "TELEX", None, "HLCU 1234567")], ["MEDUX123456", "", "", "HLCU1234567"])
 
 
 class Accuracy(unittest.TestCase):

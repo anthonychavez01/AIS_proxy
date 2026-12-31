@@ -11,8 +11,8 @@ const HULL = "M0-8.5C2.6-4.5 4 1 4.2 7L0 4.9-4.2 7C-4 1-2.6-4.5 0-8.5Z";
 const VIA = { suez: "through Suez", cape: "round the Cape" };
 const NOTES = {
   shuttle: "This ship makes frequent short trips or serves several regions, so these containers may already be on another ship.",
-  eta_placeholder: "The ETA in the file looks like a default date, so it was ignored. The estimate assumes 15 knots without stops.",
-  eta_impossible: "No ship could arrive by the ETA in the file, so it was ignored. The estimate assumes 15 knots without stops.",
+  eta_placeholder: "The ETA in the file looks like a default date, so it was ignored.",
+  eta_impossible: "No ship could arrive by the ETA in the file, so it was ignored.",
   slow: "The dates are very generous for this distance. The containers may be waiting at a port on the way.",
   sighting_old: "The ship was last seen before this trip began.",
   bad_dates: "The dates in the file are more than 150 days apart, so at least one of them is wrong.",
@@ -165,6 +165,7 @@ function drawRoute(move) {
   const stroke = (pts, o) => { L.polyline(pts, { pane: "route", interactive: false, color, weight: 2.5, ...o }).addTo(routeLayer); all.push(...pts); };
   if (t && t.line != null) {
     const pts = data.lines[t.line];
+    if (t.reach && t.band && !(s && s.basis !== "schedule")) L.polyline(t.band, { pane: "route", interactive: false, color, weight: 13, opacity: 0.22, lineCap: "butt" }).addTo(routeLayer);
     // With a real sighting elsewhere, the planned trip is only a plan.
     if (s && s.basis !== "schedule") stroke(pts, { dashArray: "2 7", opacity: 0.75 });
     else { const [done, left] = split(pts, t.done); stroke(done, {}); stroke(left, { dashArray: "2 7" }); }
@@ -184,16 +185,23 @@ function drawRoute(move) {
 }
 
 function howKnown(s, t) {
+  const km = nm => num(Math.round(nm * 1.852 / 10) * 10);
   const range = n => `Probably within ${num(Math.round(n * 1.852 / 10) * 10)} km either way.`;
   if (s && s.basis !== "schedule") {
     const seen = `Seen by coastal AIS ${ago(s.age_h)}`;
     if (!s.moving && s.basis === "projected") return [seen, "It was stopped, or should have reached its next port by now, so there is no onward route to draw. Choose a shipment below to see its planned route."];
     return s.basis === "seen" ? [seen, `Shown where it was seen.${s.ahead == null ? " Choose a shipment below to see its planned route." : ""}`] : [seen, `Moved on from there at a steady speed. ${range(s.spread_nm)}`];
   }
+  if (t.status === "waiting") return ["Still in India", `Not left when checked on ${day(t.checked)}. It was planned to leave on ${day(t.planned)}.`];
   if (t.status === "planned") return ["Not left yet", `Planned to leave on ${day(t.start)}.`];
+  if (t.status === "due" && t.learned) return ["Probably arrived", "Past trips on this route were nearly always finished by now. The file records no arrival."];
   if (t.status === "due") return ["ETA has passed", "The file records no arrival."];
   if (t.lat == null) return ["Not on the map", NOTES[t.notes.find(n => NOTES[n])] || ""];
   if (t.confirmed) return [`Updated from the shipping line${t.updated ? " on " + day(t.updated) : ""}`, `Placed from the dates you entered. ${range(t.spread_nm)}`];
+  if (t.reach) {
+    const known = t.learned.trips ? `your ${num(t.learned.trips)} past ${t.learned.trips === 1 ? "trip" : "trips"} on this route` : "past trips on similar routes";
+    return ["Estimated from past trips", `Going by ${known}, it takes ${t.learned.low} to ${t.learned.high} days. It is probably ${km(t.reach[0])} to ${km(t.reach[1])} km along the ${km(t.length_nm)} km route, shown as the pale band.${t.doubt ? " The containers have probably changed ship." : ""}`];
+  }
   return ["Estimated from dates only", t.doubt ? "The containers have probably changed ship, so this could be far off." : `This ship has not been seen by AIS. ${range(t.spread_nm)}`];
 }
 
@@ -201,9 +209,9 @@ function drawPanel() {
   const s = chosen.ship && shipByName.get(chosen.ship), t = chosen.trip != null && byId.get(String(chosen.trip));
   const [head, text] = howKnown(s, t), trips = s ? s.trips.map(id => byId.get(String(id))).sort((a, b) => b.start < a.start ? -1 : 1) : [];
   const away = s && s.basis !== "schedule" && !(t ? s.on_trip.includes(t.id) : s.on_trip.length);
-  const facts = t ? [["From", title(t.pol_name)], [t.final && t.final !== t.pod_name ? "Next port" : "To", title(t.pod_name)], ["Going to", t.final && t.final !== t.pod_name && title(t.final)], [t.start_actual ? "Left" : "Planned to leave", day(t.start)],
-    [t.confirmed ? "ETA, updated" : "ETA in file", day(t.eta)], ["At 15 knots", t.own_eta && day(t.own_eta)],
-    ["Distance", t.length_nm && `${num(t.length_nm)} nautical miles${VIA[t.path] ? " " + VIA[t.path] : ""}`], ["Voyage", t.voyage], s ? [] : ["Carrier", t.carrier]]
+  const facts = t ? [["From", title(t.pol_name)], [t.final && t.final !== t.pod_name ? "Next port" : "To", title(t.pod_name)], ["Going to", t.final && t.final !== t.pod_name && title(t.final)], [t.left_checked ? "Left, checked" : t.start_actual ? "Left" : "Planned to leave", day(t.start)],
+    [t.confirmed ? "ETA, updated" : "ETA in file", day(t.eta)], [t.learned ? "Likely arrival" : "At 15 knots", t.own_eta && day(t.own_eta)],
+    ["Distance", t.length_nm && `${num(t.length_nm)} nautical miles${VIA[t.path] ? " " + VIA[t.path] : ""}`], ["Voyage", t.voyage], ["Master BL", t.mbl.join(", ")], s ? [] : ["Carrier", t.carrier]]
     : [["Heading for", s.destination], ["Its own ETA", s.eta && day(s.eta)], ["MMSI", s.mmsi]];
   const notes = t && t.lat != null ? t.notes.filter(n => NOTES[n]).map(n => esc(NOTES[n])) : [];
   if (t && t.other) notes.push(`The dates also fit a trip ${VIA[t.other.path]}. <button class="link" id="other">${chosen.other ? "Hide that route" : "Show that route"}</button>`);
@@ -214,6 +222,7 @@ function drawPanel() {
     ${away ? `<div class="how warn"><b>Your containers have probably left this ship</b>It was seen on a different trip from the one in the file.</div>` : ""}
     <dl>${facts.filter(f => f[1]).map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join("")}</dl>
     ${t && t.status === "at_sea" ? `<div class="act"><button class="btn ${t.confirmed ? "" : "main"}" id="edit">${t.confirmed ? "Change the update" : "Update from the shipping line"}</button>${t.confirmed ? `<button class="btn" id="undo">Undo update</button>` : ""}</div>` : ""}
+    ${t && t.checked && !t.confirmed ? `<div class="act"><button class="btn" id="uncheck">Undo departure check</button></div>` : ""}
     ${notes.length ? `<ul class="notes">${notes.map(n => `<li>${n}</li>`).join("")}</ul>` : ""}
     ${trips.length ? `<h3>${trips.length === 1 ? "Shipment" : `${trips.length} shipments`} on this ship in the file</h3><ul class="trips">${trips.map(x => `<li><button data-trip="${esc(x.id)}" aria-pressed="${!!t && x.id === t.id}">
       <span>${esc(title(x.pol_name))} to ${esc(title(x.pod_name))}<br><span class="sub">${x.start_actual ? "Left" : "Planned"} ${day(x.start)}</span></span><span class="n">${count(x.containers.length, "container")}</span></button></li>`).join("")}</ul>` : ""}
@@ -225,6 +234,12 @@ function drawPanel() {
     $("undo").disabled = true;
     const r = await send("api/update/remove", { containers: t.containers });
     if (r.error) { $("undo").disabled = false; return fail(r.error); }
+    await load(); showBox(t.containers[0]);
+  };
+  if ($("uncheck")) $("uncheck").onclick = async () => {
+    $("uncheck").disabled = true;
+    const r = await send("api/departures/remove", { containers: t.containers });
+    if (r.error) { $("uncheck").disabled = false; return fail(r.error); }
     await load(); showBox(t.containers[0]);
   };
   if ($("other")) $("other").onclick = () => { chosen.other = !chosen.other; drawPanel(); drawRoute(chosen.other); $("other").focus(); };
@@ -298,6 +313,46 @@ function editForm(t) {
 }
 function editNext(t) { open({ ship: shipByName.has(t.vessel) ? t.vessel : null, trip: t.id }); queue = true; editForm(t); }
 
+/* ---------- Has it left India? ---------- */
+const BATCH = 10;
+const toCheck = () => data.shipments.filter(t => t.check).sort((a, b) => b.containers.length - a.containers.length || (a.start < b.start ? -1 : 1));
+function leftHtml() {
+  const list = toCheck(), now = list.slice(0, BATCH);
+  if (!list.length) return `<p>Every export that should have left by now has been checked.</p>`;
+  return `<p class="sub">The file rarely records real departures. Check one container from each shipment in India's Logistics Data Bank, largest shipments first.</p>
+    <div class="how"><b>1. Look them up</b>Choose Container, then Multiple, and paste.
+      <div class="act"><a class="btn" id="ldb" href="https://www.ldb.co.in" target="_blank" rel="noopener">Copy ${count(now.length, "number")} and open LDB</a></div></div>
+    <form novalidate><div class="how"><b>2. Say what it shows</b>Leave a line empty if you are not sure.</div>
+      <ul class="checks">${now.map((t, i) => `<li><b>${esc(t.containers[0])}</b><span class="sub">${esc(title(t.pol_name))} to ${esc(title(t.pod_name))}, ${count(t.containers.length, "container")}<br>Planned ${day(t.planned)}${t.vessel ? ` on ${esc(t.vessel)}` : ""}</span>
+        <div class="pair"><label>Left on<input type="date" name="d${i}"></label><label class="pick"><input type="checkbox" name="w${i}">Not left</label></div></li>`).join("")}</ul>
+      <div class="act"><button class="btn main">Save</button></div></form>
+    ${list.length > now.length ? `<p class="sub">${num(list.length - now.length)} more after these.</p>` : ""}`;
+}
+function bindLeft() {
+  const now = toCheck().slice(0, BATCH), form = $("panel").querySelector("form");
+  if (!form) return;
+  const numbers = now.map(t => t.containers[0]).join(",");
+  $("ldb").onclick = () => { navigator.clipboard.writeText(numbers).then(() => { $("ldb").textContent = `Copied ${count(now.length, "number")}`; }, () => { $("ldb").textContent = "Could not copy. Type the numbers below."; }); };
+  now.forEach((t, i) => {
+    const d = form.elements[`d${i}`], w = form.elements[`w${i}`];
+    d.oninput = () => { if (d.value) w.checked = false; };
+    w.onchange = () => { if (w.checked) d.value = ""; };
+  });
+  form.onsubmit = async e => {
+    e.preventDefault();
+    const button = form.querySelector(".main");
+    button.disabled = true; button.textContent = "Saving";
+    const r = await send("api/departures", { rows: now.map((t, i) => ({ containers: t.containers, left_on: form.elements[`d${i}`].value, waiting: form.elements[`w${i}`].checked })) });
+    button.disabled = false; button.textContent = "Save";
+    if (r.error) return fail(r.error);
+    $("panel").innerHTML = "";       // the form is done with, so the list may be drawn again
+    await load(); showView("left");
+    const done = document.createElement("div");
+    done.className = "how ok"; done.setAttribute("role", "status"); done.innerHTML = `<b>Saved for ${count(r.containers.length, "container")}</b>`;
+    $("panel").querySelector(".top").after(done);
+  };
+}
+
 /* ---------- What to update, and accuracy ---------- */
 const todo = () => data.shipments.filter(t => t.urgency > 0.2 * t.containers.length).sort((a, b) => b.urgency - a.urgency);
 const boxesIn = list => list.reduce((n, t) => n + t.containers.length, 0);
@@ -311,6 +366,7 @@ function why(t) {
 }
 function drawViews() {
   const f = data.accuracy && data.accuracy.file;
+  $("leftCount").textContent = data.accuracy ? num(toCheck().length) : "";
   $("todoCount").textContent = data.accuracy ? num(todo().length) : "";
   $("missNow").textContent = f && f.typical_km != null ? `about ${rough(f.typical_km)} km off` : "";
   document.querySelectorAll("#views button").forEach(b => b.setAttribute("aria-pressed", b.dataset.view === view));
@@ -320,12 +376,14 @@ function showView(name, focus = true) {
   chosen = null; before = null; routeLayer.clearLayers(); drawShips();
   view = name; queue = name === "todo"; drawViews();
   const y = $("panel").scrollTop;
-  $("panel").innerHTML = `<div class="top"><h2 tabindex="-1">${name === "todo" ? "Needs an update" : "Accuracy"}</h2>${CLOSE}</div>${name === "todo" ? todoHtml() : accuracyHtml()}`;
+  $("panel").innerHTML = `<div class="top"><h2 tabindex="-1">${VIEWS[name][0]}</h2>${CLOSE}</div>${VIEWS[name][1]()}`;
   $("panel").hidden = false; $("panel").scrollTop = focus ? 0 : y;
   $("panel").querySelector(".close").onclick = close;
+  if (name === "left") bindLeft();
   $("panel").querySelectorAll("[data-trip]").forEach(b => b.onclick = () => editNext(byId.get(b.dataset.trip)));
   if (focus) $("panel").querySelector("h2").focus({ preventScroll: true });
 }
+const VIEWS = { left: ["Confirm departure", leftHtml], todo: ["Needs an update", () => todoHtml()], accuracy: ["Accuracy", () => accuracyHtml()] };
 function todoHtml() {
   const list = todo(), top = list.slice(0, 20);
   if (!list.length) return `<p>Every shipment at sea has a believable ship and ETA.</p>`;
@@ -335,12 +393,17 @@ function todoHtml() {
 }
 function accuracyHtml() {
   const a = data.accuracy, f = a.file, l = a.line, p = a.projected;
-  if (!f.ships && !l.ships) return `<p>Nothing to measure yet. This fills in as ships are seen by coastal AIS.</p>`;
-  return `${f.ships ? `<p class="big">${f.same_trip} of ${f.ships} ships</p><p>were still on the trip in your file when AIS saw them. Containers booked on the others have probably changed ship.</p>` : ""}
+  const m = data.model, t = m && m.test, learned = t && t.trips ? `<h3>Trip times learned from your exports</h3>
+    <p class="big">${t.days} days</p><p>Typical error in trip length, on ${num(t.trips)} later trips the model had not seen. The old 15-knot rule was ${t.old_days} days off.</p>
+    <p class="big">${rough(t.km)} km</p><p>What that means for position, if the container is on the expected route. The 15-knot rule: ${rough(t.old_km)} km.</p>
+    <p class="sub">Only ${num(t.real)} of those trips had real departure and arrival dates. The rest were judged against the ETA in the file. Trained ${day(m.trained)} on ${num(m.past)} trips.</p>` : "";
+  if (!f.ships && !l.ships) return `<p>No ship has been checked against AIS yet. This fills in as ships are seen near a coast.</p>${learned}`;
+  return `<h3>Checked against AIS</h3>${f.ships ? `<p class="big">${f.same_trip} of ${f.ships} ships</p><p>were still on the trip in your file when AIS saw them. Containers booked on the others have probably changed ship.</p>` : ""}
     ${f.typical_km != null ? `<p class="big">${rough(f.typical_km)} km</p><p>Typical error of the date-only estimate, for ships still on that trip.</p>` : ""}
     <p class="big">${l.typical_km != null ? `${rough(l.typical_km)} km` : "Not measured yet"}</p><p>${l.typical_km != null ? `Typical error after an update from the shipping line (${count(l.ships, "ship")}).` : "Error after an update from the shipping line. It appears once AIS sees a ship you have updated."}</p>
     ${p.checks ? `<p class="big">${rough(p.typical_km)} km</p><p>Typical error when moving a ship on from its last sighting, after about ${p.typical_gap_h} hours (${count(p.checks, "check")}).</p>` : ""}
-    <h3>Each check</h3><table><thead><tr><th>Ship</th><th>Off by</th></tr></thead><tbody>${a.rows.map(r => `<tr><td>${esc(r.vessel)}<br><span class="sub">${day(r.seen_at)}, ${!r.same_trip ? "on another trip" : r.kind === "line" ? "updated shipment" : "on the trip in the file"}</span></td><td>${num(r.miss_km)} km</td></tr>`).join("")}</tbody></table>`;
+    ${learned}
+    <h3>Each AIS check</h3><table><thead><tr><th>Ship</th><th>Off by</th></tr></thead><tbody>${a.rows.map(r => `<tr><td>${esc(r.vessel)}<br><span class="sub">${day(r.seen_at)}, ${!r.same_trip ? "on another trip" : r.kind === "line" ? "updated shipment" : "on the trip in the file"}</span></td><td>${num(r.miss_km)} km</td></tr>`).join("")}</tbody></table>`;
 }
 fetch("api/ports").then(r => r.json()).then(list => { $("ports").innerHTML = list.map(([c, n]) => `<option value="${esc(portText(c, n))}">`).join(""); }).catch(() => {});
 
@@ -393,15 +456,15 @@ async function load() {
     byId = new Map(data.shipments.map(t => [String(t.id), t]));
     shipByName = new Map(data.ships.map(s => [s.name, s]));
     colors = Object.fromEntries(data.carriers.map(c => [c.id, c.color]));
-    for (const t of data.shipments) t.text = [t.vessel, t.voyage, t.carrier, t.pol, t.pol_name, t.pod, t.pod_name, ...t.containers].join(" ").toLowerCase();
+    for (const t of data.shipments) t.text = [t.vessel, t.voyage, t.carrier, t.pol, t.pol_name, t.pod, t.pod_name, ...t.mbl, ...t.containers].join(" ").toLowerCase();
     if (chosen && ((chosen.ship && !shipByName.has(chosen.ship)) || (chosen.trip != null && !byId.has(String(chosen.trip))))) { before = null; $("panel").querySelector("form") ? chosen = null : close(); }
     fan(); drawKey(); drawShips();
     drawViews();
     if (chosen && !$("panel").querySelector("form")) { drawPanel(); drawRoute(false); }
-    if (view) showView(view, false);
+    if (view && !(view === "left" && $("panel").querySelector("form"))) showView(view, false);   // never lose a half-filled form
     const seen = data.ships.filter(s => s.basis !== "schedule").length;
     $("status").className = data.problems.length ? "bad" : "";
-    $("status").textContent = `${count(data.ships.length, "ship")}. ${seen ? `${num(seen)} seen by AIS, the rest estimated from dates.` : "All estimated from dates: none seen by AIS yet."}`
+    $("status").textContent = `${count(data.ships.length, "ship")}. ${seen ? `${num(seen)} seen by AIS, the rest estimated.` : "All estimated: none seen by AIS yet."}`
       + (data.problems.length ? ` ${data.problems.join(". ")}.` : "");
     ready = true;
   } catch (err) {

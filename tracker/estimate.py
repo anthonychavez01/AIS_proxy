@@ -1,8 +1,9 @@
 """Work out where each shipment probably is.
 
-Two kinds of answer, never mixed up on the map:
+Three kinds of answer, never mixed up on the map:
   * from a real sighting of the ship (AIS), moved forward along the lane
   * from the schedule alone (ETD, ETA and the lane)
+  * from how long your past trips took, when the ETA is unusable
 """
 from __future__ import annotations
 
@@ -37,6 +38,27 @@ def pick_route(options: dict, total_h: float):
 
 def exactly_one_month(start, eta) -> bool:
     return start.day == eta.day and (eta.year * 12 + eta.month) - (start.year * 12 + start.month) == 1
+
+
+def eta_problem(s: dict, choices: dict) -> str | None:
+    """Why the ETA in the file cannot be used, or None."""
+    start, eta = s["atd"] or s["etd"], s["eta"]
+    if s.get("confirmed"):
+        return None
+    if s.get("eta_default") or exactly_one_month(start, eta):
+        return "eta_placeholder"
+    shortest = min(r.length for r in choices.values())
+    return "eta_impossible" if shortest / max(hours(eta - start), 1.0) > c.MAX_KNOTS else None
+
+
+def along_history(route, start, now, trip: dict, start_err_h):
+    """Distance run if this trip takes as long as past ones, with the 80% range."""
+    gone = max(hours(now - start), 0.0) / 24
+    knots = route.length / (trip["mid"] * 24)
+    fastest = gone * 24 * c.MAX_KNOTS        # matters when the ship may be on the longer way round
+    share = lambda days: min(gone / days * route.length, route.length, fastest)
+    slip = knots * start_err_h
+    return share(trip["mid"]), max(share(trip["high"]) - slip, 0.0), min(share(trip["low"]) + slip, route.length), knots
 
 
 def along_speed(route, start, now, start_err_h, pace_err):
@@ -102,6 +124,9 @@ def shipment(s: dict, sighting: dict | None, shuttle: bool, now: datetime, widen
         out["status"] = "planned"
     elif now >= eta + timedelta(days=1):
         out["status"] = "due"
+    if s.get("waiting"):
+        out["status"] = "waiting"      # checked: still in India
+        return out
     if (eta - start).days > c.MAX_TRIP_DAYS:
         out["status"] = "unmapped"
         out["notes"].append("bad_dates")
@@ -119,13 +144,21 @@ def shipment(s: dict, sighting: dict | None, shuttle: bool, now: datetime, widen
     start_err = c.DEPARTED_ERR_H if s["atd"] else c.DEPARTURE_ERR_H
     eta_err = c.LINE_ETA_ERR_H if s.get("confirmed") else c.ETA_ERR_H
     trip_h = max(hours(eta - start), 1.0)
-    shortest = min(choices.values(), key=lambda r: r.length)
-    placeholder = not s.get("confirmed") and (s.get("eta_default") or exactly_one_month(start, eta))
-    impossible = shortest.length / trip_h > c.MAX_KNOTS
-    if placeholder or impossible:
+    problem, trip, reach = eta_problem(s, choices), s.get("model"), None
+    if problem and trip:
+        out["notes"].append(problem)
+        eta_ok = False
+        name, route, other_name, other = pick_route(choices, trip["mid"] * 24)
+        run = lambda r: (along_history(r, start, now, trip, start_err)[0], 0.0, r.length / (trip["mid"] * 24))
+        _, low, high, _ = along_history(route, start, now, trip, start_err)
+        reach = (low, high)
+        out.update(own_eta=start + timedelta(days=trip["mid"]), learned=trip)
+        if now >= start:
+            out["status"] = "at_sea" if now < start + timedelta(days=trip["high"]) else "due"
+    elif problem:
         # The ETA says nothing, so it cannot choose between Suez and the Cape
         # either: show the shorter way and admit the other.
-        out["notes"].append("eta_placeholder" if placeholder else "eta_impossible")
+        out["notes"].append(problem)
         eta_ok = False
         name, route = next(iter(choices.items()))
         other_name = "cape" if "cape" in choices else None
@@ -138,6 +171,9 @@ def shipment(s: dict, sighting: dict | None, shuttle: bool, now: datetime, widen
         run = lambda r: along_schedule(r, start, eta, now, start_err, eta_err, pace)
     done, spread, knots = run(route)
     spread = min(spread * (1.0 if s.get("confirmed") else widen), route.length / 2)
+    if reach:
+        spread = max(done - reach[0], reach[1] - done)
+        out["reach"] = reach
     lat, lon = route.at(done)
     out.update(lat=lat, lon=lon, path=name, length_nm=round(route.length), done_nm=done, spread_nm=spread,
                knots=knots, route=route)
@@ -178,6 +214,7 @@ def shipment(s: dict, sighting: dict | None, shuttle: bool, now: datetime, widen
     if sighting.get("dest_xy") and sighting.get("eta") and sighting["eta"] > sighting["time"]:
         dest, dest_eta, err = sighting["dest_xy"], sighting["eta"], c.SHIP_ETA_ERR_H
     ship = project_ship(sighting, dest, dest_eta, err, now)
+    out.pop("reach", None)      # a sighting beats the averages
     out.update(lat=ship["lat"], lon=ship["lon"], spread_nm=ship["spread_nm"], knots=ship["knots"],
                basis="seen" if ship["age_h"] <= c.FRESH_H else "projected", age_h=ship["age_h"],
                seen_at=here, route=near, done_nm=None)
