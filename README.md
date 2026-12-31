@@ -117,6 +117,27 @@ used instead. When the dates fit both Suez and the Cape, both are shown.
 
 The starting assumptions are at the top of `tracker/config.py`.
 
+## Test the milestones in your own mobile app
+
+For testers of the company's own app only. It reads the screens with
+[Maestro](https://docs.maestro.dev) and looks for milestones that are impossible,
+missing, or differ from the job file. It never signs in and never changes
+anything in the app. Do not point it at a shipping line's app.
+
+1. Install Java 17 and Maestro (unzip to `C:\maestro`, add `C:\maestro\bin` to PATH).
+2. Connect an Android phone with USB debugging on, or start an emulator. Sign in
+   to the app by hand.
+3. Open one container's milestones and run `python -m tracker app look`.
+   It saves the words on the screen in `data/app_screen.txt`.
+4. Put `APP_ID=your.app.package` in `.env`, fit `apptest/open_container.yaml` to
+   the app, then run `python -m tracker app read` for a sample of 30.
+5. `python -m tracker app check` compares `data/app_milestones.csv` and writes
+   `data/app_anomalies.xlsx`.
+
+The milestones file has the columns `container, event, when, planned, place,
+ship`. `when` is like `2026-12-31` or `2026-12-31 14:30`; `planned` is `yes` for
+a forecast.
+
 ## Privacy
 
 `extract` keeps containers, master BL, ship, voyage, carrier, ports and dates. Customers,

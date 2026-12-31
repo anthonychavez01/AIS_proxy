@@ -1,0 +1,6 @@
+# Moves down one screen, for milestone lists longer than the phone.
+appId: ${APP_ID}
+---
+- scroll
+- waitForAnimationToEnd:
+    timeout: 3000

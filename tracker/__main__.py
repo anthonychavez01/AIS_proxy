@@ -1,4 +1,4 @@
-"""Commands: extract, train, serve, poll, accuracy."""
+"""Commands: extract, train, serve, poll, accuracy, app."""
 from __future__ import annotations
 
 import argparse
@@ -14,6 +14,33 @@ def newest_workbook():
     return max(books, key=lambda p: p.stat().st_mtime)
 
 
+def app_command(args):
+    import os
+    from datetime import date
+    from . import apptest, state
+
+    if args.step == "look":
+        try:
+            found = apptest.look()
+        except (RuntimeError, ValueError) as err:
+            raise SystemExit(f"The screen could not be read. Is a phone or emulator connected?\n{err}")
+        config.DATA.mkdir(exist_ok=True)
+        target = config.DATA / "app_screen.txt"
+        target.write_text("\n".join(found), encoding="utf-8")
+        print("\n".join(found))
+        print(f"\n{len(found)} pieces of text. Saved {target}")
+    elif args.step == "read":
+        boxes = [b.upper() for b in args.containers] or \
+            apptest.sample(min(max(args.count, 1), 100), state.load_shipments()[0], date.today())
+        print(f"Saved {apptest.read(boxes, os.environ.get('APP_ID', ''))} of {len(boxes)} in {apptest.SCREENS}")
+    else:
+        found = apptest.check(state.load_shipments()[0])
+        print(f"{found['checked']} containers checked, {found['clean']} without a problem")
+        for what, n in found["kinds"].most_common():
+            print(f"{n:>5}  {what}")
+        print(f"Saved {apptest.REPORT}")
+
+
 def main():
     parser = argparse.ArgumentParser(prog="python -m tracker", description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -26,6 +53,10 @@ def main():
     p.add_argument("--open", action="store_true", help="open the browser too")
     sub.add_parser("poll", help="look up the watched ships once")
     sub.add_parser("accuracy", help="how far off past estimates were")
+    p = sub.add_parser("app", help="test the milestones in your own mobile app")
+    p.add_argument("step", choices=["look", "read", "check"])
+    p.add_argument("containers", nargs="*", help="for read: these containers instead of a sample")
+    p.add_argument("--count", type=int, default=30, help="for read: how many to sample (up to 100)")
     args = parser.parse_args()
     config.load_env()
 
@@ -44,6 +75,8 @@ def main():
             if t["held"] is not None:
                 print(f"The 80% range held {t['held']:.0%} of the time.")
         print(f"Saved {config.MODEL}")
+    elif args.command == "app":
+        app_command(args)
     elif args.command == "serve":
         if not config.SHIPMENTS.exists():
             raise SystemExit('No shipments yet. Run:  python -m tracker extract "your-file.xlsx"')

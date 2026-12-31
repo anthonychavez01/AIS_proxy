@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from tracker import accuracy, config, departures, estimate, extract, lines, live, ports, predict, routes, server, state, updates  # noqa: E402
+from tracker import accuracy, apptest, config, departures, estimate, extract, lines, live, ports, predict, routes, server, state, updates  # noqa: E402
 
 UTC = timezone.utc
 NOW = datetime(2026, 12, 29, 12, tzinfo=UTC)
@@ -370,6 +370,74 @@ class Learned(unittest.TestCase):
         self.assertEqual([extract.clean_bl(v) for v in ("MEDU-X123456", "TELEX", None, "HLCU 1234567")], ["MEDUX123456", "", "", "HLCU1234567"])
 
 
+class AppMilestones(unittest.TestCase):
+    now = datetime(2026, 12, 31, 12)
+    job = dict(containers=["CSQU3054383"], pol="INNSA", pol_name="NHAVA SHEVA (JNPT)", pod="NLRTM", pod_name="ROTTERDAM", vessel="MSC ONE",
+               carrier="MEDITERRANEAN SHIPPING", etd=datetime(2026, 11, 20, 12, tzinfo=UTC), atd=None)
+    trip = [("Empty to Shipper", "2026-11-15", "", "Nhava Sheva, IN", ""), ("Export received at CY", "2026-11-18", "", "Nhava Sheva, IN", ""),
+            ("Export Loaded on Vessel", "2026-11-20", "", "Nhava Sheva, IN", "MSC ONE"), ("Vessel departure", "2026-11-20", "", "Nhava Sheva, IN", "MSC ONE"),
+            ("Vessel arrival", "2026-11-23", "", "Colombo, LK", "MSC ONE"), ("Full Transshipment Discharged", "2026-11-23", "", "Colombo, LK", "MSC ONE"),
+            ("Full Transshipment Loaded", "2026-12-01", "", "Colombo, LK", "MSC TWO"), ("Vessel departure", "2026-12-01", "", "Colombo, LK", "MSC TWO"),
+            ("Estimated Time of Arrival", "2027-01-08", "yes", "Rotterdam, NL", "MSC TWO")]
+
+    def found(self, change=None, drop=(), job="same", now=None):
+        rows = [dict(zip(("event", "when", "planned", "place", "ship"), t)) for i, t in enumerate(self.trip) if i not in drop]
+        if change:
+            change(rows)
+        return [p[1] for p in apptest.problems("CSQU3054383", rows, self.job if job == "same" else job, now or self.now)]
+
+    def test_a_good_trip_is_clean(self):
+        self.assertEqual(self.found(), [])
+        self.assertEqual(self.found(lambda r: r.reverse()), [])      # apps often show the newest first
+
+    def test_planted_mistakes(self):
+        def put(i, **kw):
+            return lambda rows: rows[i].update(kw)
+        for words, change, drop in (
+                ("future", put(7, when="2027-01-05"), ()), ("shown twice", lambda r: r.append(dict(r[2])), ()),
+                ("Loaded again", None, (5,)), ("no loading before", None, (2, 3)), ("No ship name", put(6, ship=""), ()),
+                ("Too fast", put(4, place="Rotterdam, NL", when="2026-11-24"), (4,)), ("Ship changes", put(5, ship="MSC NINE"), ()),
+                ("without a readable date", put(4, when="soon"), ()), ("First ship differs", lambda r: [x.update(ship="MSC SIX") for x in r[2:6]], ()),
+                ("Loading port differs", lambda r: [x.update(place="Mundra, IN") for x in r[:4]], ()),
+                ("Left on a different date", lambda r: [x.update(when="2026-11-10") for x in r[:4]], ()), ("No milestones, though", None, range(9))):
+            with self.subTest(words):
+                self.assertTrue(any(words in p for p in self.found(change, drop)), self.found(change, drop))
+        self.assertIn("Planned arrival has passed with no news", self.found(now=datetime(2027, 1, 15)))
+        self.assertIn("No news for over 30 days, and no arrival planned", self.found(drop=(8,), now=datetime(2027, 1, 15)))
+        self.assertIn("Container is not among the current export shipments", self.found(job=None))
+
+    def test_line_wording(self):
+        for text, kind in (("'ONE HARBOUR' Departure from Port of Loading", "departed"), ("Unloaded from 'X' at Transshipment Port", "unloaded"),
+                           ("Loaded on 'X' at Port of Loading", "loaded"), ("Gate In to Outbound Terminal", "gate_in"), ("Empty Container Returned from Customer", "returned"),
+                           ("Import to consignee", "gate_out"), ("Rail departure from ICD", "other"), ("Import Discharged from Vessel", "unloaded")):
+            self.assertEqual(apptest.kind_of(text), kind, text)
+
+    def test_screen_text_in_reading_order(self):
+        leaf = lambda text, y: {"attributes": {"text": text, "accessibilityText": "", "bounds": f"[0,{y}][100,{y + 40}]"}, "children": []}
+        tree = {"attributes": {}, "children": [leaf("Discharged", 300), leaf("CSQU3054383", 40), leaf("  ", 80), leaf("Loaded", 200)]}
+        self.assertEqual(apptest.texts("Running on emulator\n" + json.dumps(tree)), ["CSQU3054383", "Loaded", "Discharged"])
+
+    def test_read_and_report(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            screen = json.dumps({"attributes": {"text": "Loaded", "bounds": "[0,0][1,1]"}, "children": []})
+            with mock.patch.multiple(apptest, SCREENS=root / "s", MILESTONES=root / "m.csv", REPORT=root / "r.xlsx"), mock.patch.object(config, "DATA", root), \
+                    mock.patch.object(apptest.time, "sleep"), mock.patch.object(apptest, "_maestro", return_value=screen) as tool:
+                self.assertEqual(apptest.read(["CSQU3054383", "BAD; rm"], "com.a.b", say=lambda *_: None), 1)
+                self.assertTrue(all("BAD" not in " ".join(map(str, c.args)) for c in tool.call_args_list))
+                with self.assertRaises(SystemExit):
+                    apptest.read(["CSQU3054383"], "")
+                (root / "m.csv").write_text("container,event,when,planned,place,ship\nCSQU3054383,Loaded,2027-03-01,,Nhava Sheva,\nMSKU7799553,,,,,\n")
+                result = apptest.check([{**self.job, "atd": None}], self.now)
+                self.assertEqual((result["checked"], result["clean"], result["levels"]["Wrong"]), (2, 0, 1))
+                self.assertTrue((root / "r.xlsx").exists())
+
+    def test_sample_covers_small_shipments(self):
+        jobs = [{**self.job, "containers": [f"B{i:02}"] * n} for i, n in enumerate([9, 8, 7, 1, 1, 1, 1, 1])]
+        self.assertEqual(apptest.sample(4, jobs, date(2026, 12, 31))[:2], ["B00", "B01"])
+        self.assertEqual(len(set(apptest.sample(4, jobs, date(2026, 12, 31)))), 4)
+
+
 class Accuracy(unittest.TestCase):
     def test_each_sighting_is_checked_once(self):
         db = live.connect(":memory:")
@@ -398,6 +466,9 @@ class Server(unittest.TestCase):
         threading.Thread(target=web.serve_forever, daemon=True).start()
         self.addCleanup(web.server_close)
         self.addCleanup(web.shutdown)
+        patch = mock.patch.object(state, "load_shipments", return_value=([], []))      # not the real data
+        patch.start()
+        self.addCleanup(patch.stop)
         own, kind = f"http://127.0.0.1:{self.port}", "application/json"
         self.assertEqual(self.post(Origin="https://evil.example", **{"Content-Type": kind}), 403)
         self.assertEqual(self.post(**{"Content-Type": kind}), 403)

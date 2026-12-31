@@ -1,0 +1,14 @@
+# Opens one container's milestones in the app under test.
+# Sign in by hand first: this never clears the app or handles a password.
+# The words in quotes are guesses until we have seen the real screens.
+appId: ${APP_ID}
+---
+- launchApp:
+    stopApp: false
+- tapOn: "Search.*"
+- eraseText: 20
+- inputText: ${CONTAINER}
+- pressKey: Enter
+- hideKeyboard
+- waitForAnimationToEnd:
+    timeout: 8000
